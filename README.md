@@ -7,6 +7,7 @@ A native [Omarchy](https://omarchy.org/) shell plugin for switching between Hypr
 ## Features
 
 - Most-recently-used window ordering from Hyprland's `focusHistoryID`
+- Live previews of every window, in client cards and in the miniature layout of each workspace card
 - Vim navigation (`h`, `j`, `k`, `l`) and arrow-key navigation
 - Grid navigation with wrapping
 - Close the selected client, or every client in the selected workspace, with `q`, `Delete`, or middle-click
@@ -91,7 +92,10 @@ Third-party plugin settings live on the plugin entry in `~/.config/omarchy/shell
   "filterBy": [],
   "excludeWorkspaces": [],
   "killKey": "q",
-  "wrapNavigation": true
+  "wrapNavigation": true,
+  "livePreviews": true,
+  "maxLivePreviews": 24,
+  "previewCardScale": 1.5
 }
 ```
 
@@ -110,6 +114,9 @@ Supported settings:
 | `dimBackdrop` | `false` | Dim the desktop behind the switcher. |
 | `wrapNavigation` | `true` | Wrap at grid edges. |
 | `commitOnModifierRelease` | `true` | Focus selection when Alt is released. |
+| `livePreviews` | `true` | Show a live preview of each window, with its app icon as a badge in the corner, instead of the app icon alone. Windows on a special workspace that is not shown (minimised ones, for example) and windows hidden behind a fullscreen window show their icon instead, as does a window in the moment between opening and its first frame. |
+| `maxLivePreviews` | `24` | Show previews only while there are at most this many windows that can be previewed (0–256), counting every window on every workspace, whatever the switcher lists; above it, every card shows icons. Each previewed window keeps two full-size frame buffers, also while the switcher is closed, so that its last frame can be shown at once on the next open: about 66 MB for a fullscreen 4K window, so 24 such windows hold about 1.6 GB. Lower this setting to bound that memory. |
+| `previewCardScale` | `1.5` | How much larger the cards are while they show previews (1–4; `1` keeps the icon-card size). The factor is reduced when `itemsPerRow` columns or `maxVisibleRows` rows of enlarged cards would not fit the screen. |
 
 A summon payload can temporarily override any setting. For example:
 

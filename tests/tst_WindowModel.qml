@@ -5,6 +5,69 @@ import "../WindowModel.js" as WindowModel
 TestCase {
   name: "WindowModel"
 
+  ListModel { id: syncModel }
+
+  function modelKeys() {
+    var keys = []
+    for (var i = 0; i < syncModel.count; i++)
+      keys.push(syncModel.get(i).key + "=" + syncModel.get(i).title)
+    return keys.join(",")
+  }
+
+  function test_syncListModel() {
+    syncModel.clear()
+    WindowModel.syncListModel(syncModel, [
+      { key: "a", title: "A" }, { key: "b", title: "B" }, { key: "c", title: "C" }
+    ], "key")
+    compare(modelKeys(), "a=A,b=B,c=C")
+
+    // Reordering moves the existing rows instead of replacing them.
+    var inserted = 0
+    var removed = 0
+    function countInserted() { inserted++ }
+    function countRemoved() { removed++ }
+    syncModel.rowsInserted.connect(countInserted)
+    syncModel.rowsRemoved.connect(countRemoved)
+    WindowModel.syncListModel(syncModel, [
+      { key: "c", title: "C" }, { key: "a", title: "A2" }, { key: "b", title: "B" }
+    ], "key")
+    compare(modelKeys(), "c=C,a=A2,b=B")
+    compare(inserted, 0)
+    compare(removed, 0)
+
+    // Entries that appear or vanish are inserted and removed around the rest.
+    WindowModel.syncListModel(syncModel, [
+      { key: "d", title: "D" }, { key: "b", title: "B" }, { key: "c", title: "C" }, { key: "e", title: "E" }
+    ], "key")
+    compare(modelKeys(), "d=D,b=B,c=C,e=E")
+    compare(inserted, 2)
+    compare(removed, 1)
+    syncModel.rowsInserted.disconnect(countInserted)
+    syncModel.rowsRemoved.disconnect(countRemoved)
+
+    WindowModel.syncListModel(syncModel, [], "key")
+    compare(syncModel.count, 0)
+  }
+
+  function test_fitCardScale() {
+    compare(WindowModel.fitCardScale(1.5, [3, 4.7]), 1.5)
+    compare(WindowModel.fitCardScale(2, [1.4, 3]), 1.4)
+    compare(WindowModel.fitCardScale(2, [3, 1.2]), 1.2)
+    // Too small a screen never shrinks cards below the icon-card size.
+    compare(WindowModel.fitCardScale(2, [0.6, 3]), 1)
+    // Unknown limits (the panel has no size yet) are ignored.
+    compare(WindowModel.fitCardScale(1.5, [-0.2, 0, NaN]), 1.5)
+    compare(WindowModel.fitCardScale("x", []), 1)
+  }
+
+  function test_viewKey() {
+    var base = WindowModel.normalizedConfig({ switchMode: "workspaces", excludeWorkspaces: ["special:.*"] }, {})
+    var reversed = WindowModel.normalizedConfig({ switchMode: "workspaces", excludeWorkspaces: ["special:.*"] }, { direction: "previous" })
+    var clients = WindowModel.normalizedConfig({ excludeWorkspaces: ["special:.*"] }, {})
+    compare(WindowModel.viewKey(base), WindowModel.viewKey(reversed))
+    verify(WindowModel.viewKey(base) !== WindowModel.viewKey(clients))
+  }
+
   function test_gridNavigation() {
     compare(WindowModel.nextGridIndex(0, "down", 5, 2, true), 2)
     compare(WindowModel.nextGridIndex(2, "down", 5, 2, true), 4)
@@ -79,6 +142,21 @@ TestCase {
     compare(WindowModel.normalizedConfig({ showWorkspaceNumbers: false }, {}).showWorkspace, false)
     verify(WindowModel.normalizedConfig({ showSpecialWorkspaceBadge: true }, {}).showSpecialWorkspaceBadge)
     verify(!WindowModel.normalizedConfig({ showSpecialWorkspaceBadge: false }, {}).showSpecialWorkspaceBadge)
+
+    verify(defaults.livePreviews)
+    compare(defaults.maxLivePreviews, 24)
+    verify(!WindowModel.normalizedConfig({ livePreviews: false }, {}).livePreviews)
+    verify(!WindowModel.normalizedConfig({}, { live_previews: false }).livePreviews)
+    compare(WindowModel.normalizedConfig({ maxLivePreviews: 8 }, {}).maxLivePreviews, 8)
+    compare(WindowModel.normalizedConfig({ max_live_previews: "12" }, {}).maxLivePreviews, 12)
+    compare(WindowModel.normalizedConfig({ maxLivePreviews: -3 }, {}).maxLivePreviews, 0)
+    compare(WindowModel.normalizedConfig({ maxLivePreviews: "lots" }, {}).maxLivePreviews, 24)
+    compare(defaults.previewCardScale, 1.5)
+    compare(WindowModel.normalizedConfig({ previewCardScale: 2 }, {}).previewCardScale, 2)
+    compare(WindowModel.normalizedConfig({}, { preview_card_scale: "1.25" }).previewCardScale, 1.25)
+    compare(WindowModel.normalizedConfig({ previewCardScale: 0.5 }, {}).previewCardScale, 1)
+    compare(WindowModel.normalizedConfig({ previewCardScale: 9 }, {}).previewCardScale, 4)
+    compare(WindowModel.normalizedConfig({ previewCardScale: "big" }, {}).previewCardScale, 1.5)
   }
 
   function test_terminalCommandParsing() {
@@ -118,8 +196,154 @@ TestCase {
     compare(layout[1].y, 0)
     compare(layout[1].appClass, "foot")
     compare(layout[1].pid, 20)
+    compare(layout[0].address, "0x1")
+    compare(layout[1].address, "0x2")
 
     compare(WindowModel.workspaceLayout(clients, [], 1, 7).length, 0)
+
+    // Client geometry is in layout coordinates: a scaled monitor covers fewer
+    // of them than its mode has pixels, and a rotated one swaps its sides.
+    var scaled = WindowModel.workspaceLayout(clients, [{ id: 7, x: 100, y: 100, width: 3600, height: 2000, scale: 2 }], 1, 7)
+    compare(scaled[0].w, 0.5)
+    compare(scaled[1].x, 0.5)
+    var rotated = WindowModel.workspaceLayout([
+      { address: "0x5", mapped: true, workspace: { id: 1 }, at: [0, 500], size: [1000, 1000] }
+    ], [{ id: 7, x: 0, y: 0, width: 2000, height: 1000, scale: 1, transform: 1 }], 1, 7)
+    compare(rotated[0].y, 0.25)
+    compare(rotated[0].w, 1)
+    compare(rotated[0].h, 0.5)
+  }
+
+  function test_monitorAspect() {
+    var monitors = [
+      { id: 1, width: 3840, height: 2160, scale: 1.5, transform: 0 },
+      { id: 2, width: 1920, height: 1200, scale: 1, transform: 3 },
+      { id: 3, width: 0, height: 0 }
+    ]
+    compare(WindowModel.monitorAspect(monitors, 1), 3840 / 2160)
+    compare(WindowModel.monitorAspect(monitors, 2), 1200 / 1920)
+    compare(WindowModel.monitorAspect(monitors, 3), 0)
+    compare(WindowModel.monitorAspect(monitors, 9), 0)
+  }
+
+  function test_fitAspect() {
+    var wide = WindowModel.fitAspect(200, 100, 16 / 9)
+    compare(wide.width, 100 * 16 / 9)
+    compare(wide.height, 100)
+    var tall = WindowModel.fitAspect(160, 120, 16 / 9)
+    compare(tall.width, 160)
+    compare(tall.height, 90)
+    var unknown = WindowModel.fitAspect(160, 120, 0)
+    compare(unknown.width, 160)
+    compare(unknown.height, 120)
+  }
+
+  function test_previewKey() {
+    compare(WindowModel.previewKey("0x55A325a9b720"), "55a325a9b720")
+    compare(WindowModel.previewKey("55a325a9b720"), "55a325a9b720")
+    compare(WindowModel.previewKey(""), "")
+    compare(WindowModel.previewKey(undefined), "")
+  }
+
+  function test_previewSelection() {
+    var config = WindowModel.normalizedConfig({ maxLivePreviews: 4 }, {})
+    var shown = { "DP-1": "special:scratchpad" }
+    var clients = [
+      { address: "0x1", mapped: true, workspace: { id: 1, name: "1" } },
+      { address: "0xA", mapped: true, workspace: { id: 2, name: "2" } },
+      { address: "0x1", mapped: true, workspace: { id: 1, name: "1" } },
+      { address: "", mapped: true, workspace: { id: 1, name: "1" } },
+      { address: "0x3", mapped: false, workspace: { id: 1, name: "1" } },
+      // Parked on a hidden special workspace: no preview, and not counted.
+      { address: "0x4", mapped: true, workspace: { id: -99, name: "special:switcharoo_minimized" } },
+      { address: "0x5", mapped: true, workspace: { id: -98, name: "special:scratchpad" } },
+      // Behind a fullscreen window.
+      { address: "0x6", mapped: true, workspace: { id: 7, name: "7" }, fullscreen: 2 },
+      { address: "0x7", mapped: true, workspace: { id: 7, name: "7" }, fullscreen: 0 }
+    ]
+    var selection = WindowModel.previewSelection(clients, config, shown)
+    compare(Object.keys(selection).sort().join(","), "1,5,6,a")
+    // Hidden special workspaces do not count towards the cap.
+    compare(Object.keys(WindowModel.previewSelection(clients, config, {})).sort().join(","), "1,6,a")
+    // One window over the cap: no window gets a preview rather than a few.
+    var tight = WindowModel.normalizedConfig({ maxLivePreviews: 3 }, {})
+    compare(Object.keys(WindowModel.previewSelection(clients, tight, {})).length, 3)
+    compare(Object.keys(WindowModel.previewSelection(clients, tight, shown)).length, 0)
+
+    var off = WindowModel.normalizedConfig({ livePreviews: false }, {})
+    compare(Object.keys(WindowModel.previewSelection(clients, off, shown)).length, 0)
+    var none = WindowModel.normalizedConfig({ maxLivePreviews: 0 }, {})
+    compare(Object.keys(WindowModel.previewSelection(clients, none, shown)).length, 0)
+
+    verify(WindowModel.sameKeys({ a: true, b: true }, { b: true, a: true }))
+    verify(!WindowModel.sameKeys({ a: true }, { a: true, b: true }))
+    verify(WindowModel.sameKeys({}, {}))
+  }
+
+  function test_captureRetry() {
+    // A view keeps retrying while it should have a frame and has none.
+    verify(WindowModel.captureNeedsRetry(true, true, false))
+    verify(!WindowModel.captureNeedsRetry(true, true, true))
+    verify(!WindowModel.captureNeedsRetry(false, true, false))
+    verify(!WindowModel.captureNeedsRetry(true, false, false))
+
+    compare(WindowModel.captureRetryDelay(0, false), 300)
+    compare(WindowModel.captureRetryDelay(1, false), 600)
+    compare(WindowModel.captureRetryDelay(3, false), 2400)
+    compare(WindowModel.captureRetryDelay(4, false), 4800)
+    compare(WindowModel.captureRetryDelay(5, false), 5000)
+    compare(WindowModel.captureRetryDelay(1000, false), 5000)
+    compare(WindowModel.captureRetryDelay(0, true), 300)
+    compare(WindowModel.captureRetryDelay(9, true), 600)
+    compare(WindowModel.captureRetryDelay(undefined, false), 300)
+
+    // The wait counts from the session's start: a young session gets the
+    // rest of its time, an old one whose frame was dropped is retried now.
+    compare(WindowModel.captureRetryWait(10000, 0, false, 10100), 200)
+    compare(WindowModel.captureRetryWait(10000, 0, false, 10300), 0)
+    compare(WindowModel.captureRetryWait(10000, 0, false, 50000), 0)
+    compare(WindowModel.captureRetryWait(10000, 2, false, 10000), 1200)
+    // Opening resets the attempts: a backed-off session that is young keeps
+    // its first-frame time, it is not cut short.
+    compare(WindowModel.captureRetryWait(10000, 0, true, 10050), 250)
+    compare(WindowModel.captureRetryWait(0, 0, false, 10000), 0)
+  }
+
+  function test_hiddenByFullscreen() {
+    var hidden = WindowModel.hiddenByFullscreen([
+      { address: "0x1", mapped: true, workspace: { id: 1 }, fullscreen: 2 },
+      { address: "0x2", mapped: true, workspace: { id: 1 }, fullscreen: 0 },
+      { address: "0x3", mapped: true, workspace: { id: 1 }, fullscreen: 0, pinned: true },
+      { address: "0x4", mapped: true, workspace: { id: 2 }, fullscreen: 0 },
+      { address: "0x5", mapped: true, workspace: { id: 3 }, fullscreen: 1 },
+      { address: "0x6", mapped: true, workspace: { id: 3 }, fullscreen: 0 },
+      { address: "0x7", mapped: true, workspace: { id: 3 }, fullscreen: 0, allowedOverFullscreen: true }
+    ])
+    compare(Object.keys(hidden).sort().join(","), "2,6")
+  }
+
+  function test_specialWorkspacePreviews() {
+    // As `hyprctl -j monitors` reports them on Hyprland 0.57.
+    var shown = WindowModel.shownSpecialWorkspaces([
+      { id: 0, name: "DP-1", specialWorkspace: { address: "special:scratchpad", type: "special", name: "special:scratchpad" } },
+      { id: 1, name: "HDMI-A-1", specialWorkspace: { address: "", type: "", name: "" } }
+    ])
+    compare(JSON.stringify(shown), JSON.stringify({ "DP-1": "special:scratchpad" }))
+
+    verify(WindowModel.isPreviewableWorkspace("3", shown))
+    verify(WindowModel.isPreviewableWorkspace("special:scratchpad", shown))
+    verify(!WindowModel.isPreviewableWorkspace("special:switcharoo_minimized", shown))
+    verify(!WindowModel.isPreviewableWorkspace("", shown))
+
+    // activespecial>>WORKSPACE,MONITOR, with an empty workspace on close.
+    var opened = WindowModel.withActiveSpecial(shown, "special:notes, todo,HDMI-A-1")
+    compare(opened["HDMI-A-1"], "special:notes, todo")
+    compare(opened["DP-1"], "special:scratchpad")
+    compare(shown["HDMI-A-1"], undefined)
+    var closed = WindowModel.withActiveSpecial(opened, ",DP-1")
+    compare(closed["DP-1"], undefined)
+    verify(!WindowModel.isPreviewableWorkspace("special:scratchpad", closed))
+    verify(WindowModel.isPreviewableWorkspace("special:notes, todo", closed))
   }
 
   function test_workspaceFilterAndOrdering() {

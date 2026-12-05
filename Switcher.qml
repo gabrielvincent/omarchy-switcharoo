@@ -23,6 +23,19 @@ Item {
   property bool sawKeyEvent: false
   property bool openedViaShortcut: false
   property bool refreshPending: false
+  // The cards of the last snapshot are kept while the switcher is closed and
+  // refreshed in the background, so that reordering happens out of sight and
+  // the next open can show them at once. modelViewKey identifies what they
+  // show ("" when they cannot be reused). modelStale is set from the moment
+  // their order may have changed until a snapshot requested after that moment
+  // has been applied.
+  property string modelViewKey: ""
+  property bool modelStale: true
+  property int staleSerial: 0
+  property int snapshotSerial: -1
+  property bool showingCachedModel: false
+  property bool discardInFlightSnapshot: false
+  property string lastActiveAddress: ""
   // These maps retain the original destination while a window/workspace is
   // parked in Switcharoo's special workspace.
   property var minimizedClients: ({})
@@ -53,11 +66,37 @@ Item {
   property var runtimeConfig: WindowModel.normalizedConfig({}, {})
   property int lastKnownCardWidth: 0
   property string errorMessage: ""
+  // Live previews. previewPool holds one ScreencopyView per window, keyed by
+  // WindowModel.previewKey(), and lends it to whichever card or tile shows
+  // that window (see PreviewSlot). Keeping the views out of the delegates
+  // means a captured frame survives delegates being recreated: model clears,
+  // tile layouts changing, cards scrolling out of view.
+  property var previewAddresses: ({})
+  property var previewViews: ({})
+  property int previewRevision: 0
+  property var shownSpecialWorkspaces: ({})
+  property bool previewWarmup: false
+  // Frames the switcher's panel has presented; see PreviewSlot.
+  property int panelFrames: 0
 
   readonly property int windowCount: windowModel.count
   readonly property int minimumCellWidth: Style.space(190)
-  readonly property int cellWidth: Style.space(210)
-  readonly property int cellHeight: Style.space(142)
+  readonly property int baseCellWidth: Style.space(210)
+  readonly property int baseCellHeight: Style.space(142)
+  // Cards are enlarged while they hold previews, as far as the configured
+  // columns and rows still fit. The panel has no size before it is first
+  // shown; the limits are then unknown and the configured factor is used.
+  readonly property bool previewsInUse: runtimeConfig.livePreviews && Object.keys(root.previewAddresses).length > 0
+  readonly property real cellScale: root.previewsInUse
+    ? WindowModel.fitCardScale(runtimeConfig.previewCardScale, [
+        (panel.width - Style.gapsOut * 4 - root.contentPadding * 2 - root.surfaceBorderWidth * 2)
+          / (runtimeConfig.itemsPerRow * root.baseCellWidth),
+        (panel.height - Style.gapsOut * 4 - root.headerHeight - root.footerHeight - root.contentPadding * 2 - root.surfaceBorderWidth * 2)
+          / (runtimeConfig.maxVisibleRows * root.baseCellHeight),
+      ])
+    : 1
+  readonly property int cellWidth: Math.floor(root.baseCellWidth * root.cellScale)
+  readonly property int cellHeight: Math.floor(root.baseCellHeight * root.cellScale)
   readonly property int contentPadding: Style.spacing.panelPadding
   readonly property int surfaceBorderWidth: Math.max(1, Style.normalBorderWidth)
   readonly property int headerHeight: Math.max(Style.space(34), Style.font.caption + Style.spacing.controlPaddingY * 2)
@@ -76,9 +115,157 @@ Item {
   readonly property int calculatedCardWidth: Math.min(panel.width - Style.gapsOut * 4, Math.max(root.footerMinimumWidth, gridWidth + contentPadding * 2 + surfaceBorderWidth * 2))
   // Keep the previous card width during the asynchronous initial snapshot so
   // clearing the model does not make the card briefly collapse and grow again.
-  readonly property int cardWidth: root.loading && root.lastKnownCardWidth > 0
+  readonly property int cardWidth: root.loading && root.windowCount === 0 && root.lastKnownCardWidth > 0
     ? root.lastKnownCardWidth : root.calculatedCardWidth
   readonly property int cardHeight: Math.min(panel.height - Style.gapsOut * 4, headerHeight + gridHeight + footerHeight + contentPadding * 2 + surfaceBorderWidth * 2)
+
+  // Borrows a window's view from previewPool while this slot exists. A view
+  // is lent to one slot at a time: the latest one to ask gets it, which lets
+  // a recreated delegate take it over from the one it replaces. `showing` is
+  // false until the view has a frame; callers show their icon meanwhile.
+  component PreviewSlot: Item {
+    id: slot
+
+    property ScreencopyView view: null
+    property Item pool: null
+    property string badgeSource: ""
+    property real badgeSize: 16
+    property ScreencopyView lent: null
+    readonly property bool lentHere: slot.view !== null && slot.view.parent === slot
+    readonly property bool live: slot.lentHere && slot.view.hasContent
+    // Quickshell drops a view's frame when a capture fails, which Hyprland
+    // does whenever the window is resized mid-capture: on every tick of a
+    // resize animation. While the switcher is open and until the view has a
+    // frame again, show a copy of the last one drawn here (heldFrame) instead
+    // of switching to the icon. The copy does not survive the panel being
+    // hidden, so nothing is held across a close.
+    property bool holding: false
+    // panelFrames when the view started drawing here, or -1.
+    property int drawnSince: -1
+    // heldFrame has a frame: one rendered after the view started drawing
+    // here has been presented, counting one more for a frame that was
+    // already being rendered at that moment. It stays valid until the panel
+    // is hidden, also across frames dropped and recovered in between.
+    property bool heldReady: false
+    property real heldAspect: 0
+    readonly property bool showing: slot.live
+      || (slot.holding && root.opened && slot.lentHere && slot.view.capturable)
+    readonly property real aspect: slot.live && slot.view.sourceSize.height > 0
+      ? slot.view.sourceSize.width / slot.view.sourceSize.height : slot.heldAspect
+    readonly property var fitted: WindowModel.fitAspect(slot.width, slot.height, slot.aspect)
+    readonly property rect contentRect: Qt.rect(
+      Math.round((slot.width - slot.fitted.width) / 2), Math.round((slot.height - slot.fitted.height) / 2),
+      slot.fitted.width, slot.fitted.height)
+    readonly property bool drawing: slot.live && root.opened
+
+    function claim() {
+      if (slot.lent && slot.lent !== slot.view) slot.release()
+      if (!slot.view) return
+      slot.view.parent = slot
+      slot.lent = slot.view
+    }
+
+    function release() {
+      if (slot.lent && slot.lent.parent === slot) slot.lent.parent = slot.pool
+      slot.lent = null
+    }
+
+    function stopHolding() {
+      slot.holding = false
+      holdTimer.stop()
+    }
+
+    function forgetHeldFrame() {
+      slot.drawnSince = -1
+      slot.heldReady = false
+      slot.stopHolding()
+    }
+
+    onViewChanged: slot.claim()
+    Component.onCompleted: slot.claim()
+    Component.onDestruction: slot.release()
+
+    onLentHereChanged: if (!slot.lentHere) slot.forgetHeldFrame()
+
+    onDrawingChanged: if (slot.drawing) slot.drawnSince = root.panelFrames
+
+    onLiveChanged: {
+      if (slot.live) {
+        slot.stopHolding()
+        slot.heldAspect = slot.aspect
+        return
+      }
+      if (slot.drawnSince >= 0 && root.panelFrames >= slot.drawnSince + 2) slot.heldReady = true
+      if (root.opened && slot.lentHere && slot.view.capturable && slot.heldReady) {
+        slot.holding = true
+        holdTimer.restart()
+      }
+    }
+
+    Connections {
+      target: root
+      function onOpenedChanged() { if (!root.opened) slot.forgetHeldFrame() }
+    }
+
+    Connections {
+      target: slot.lentHere ? slot.view : null
+      function onSourceSizeChanged() { if (slot.live) slot.heldAspect = slot.aspect }
+      // A window that cannot be previewed any more shows its icon at once.
+      function onCapturableChanged() { if (!slot.view.capturable) slot.stopHolding() }
+    }
+
+    // Past this, the window is most likely not coming back soon; show the
+    // icon rather than a frame that keeps getting older.
+    Timer {
+      id: holdTimer
+      interval: 3000
+      onTriggered: slot.holding = false
+    }
+
+    // A zero-sized clip still lets the source update: the copy follows the
+    // view while it is live, freezes when the view loses its frame, and is
+    // only uncovered then.
+    Item {
+      clip: true
+      x: slot.contentRect.x
+      y: slot.contentRect.y
+      width: slot.holding ? slot.contentRect.width : 0
+      height: slot.holding ? slot.contentRect.height : 0
+
+      ShaderEffectSource {
+        id: heldFrame
+        width: slot.contentRect.width
+        height: slot.contentRect.height
+        sourceItem: slot.lentHere ? slot.view : null
+        live: slot.live
+        hideSource: false
+      }
+    }
+
+    // The app icon, as a badge in the preview's bottom-right corner.
+    Rectangle {
+      visible: slot.showing && slot.badgeSource !== ""
+      z: 1
+      width: slot.badgeSize + 4
+      height: width
+      radius: 3
+      x: slot.contentRect.x + slot.contentRect.width - width - 2
+      y: slot.contentRect.y + slot.contentRect.height - height - 2
+      color: Util.alpha(Color.menu.background, 0.8)
+
+      Image {
+        anchors.centerIn: parent
+        width: slot.badgeSize
+        height: width
+        source: slot.badgeSource
+        sourceSize.width: width
+        sourceSize.height: height
+        fillMode: Image.PreserveAspectFit
+        asynchronous: true
+        smooth: true
+      }
+    }
+  }
 
   function pluginId() {
     return String((root.manifest && root.manifest.id) || "io.github.gabrielvincent.switcharoo")
@@ -130,15 +317,36 @@ Item {
     root.runtimeConfig = nextConfig
     root.opened = true
     root.loading = true
-    // Never expose the model from the previous invocation while the new
-    // compositor snapshot is being collected.  In particular, workspace
-    // previews can otherwise appear briefly in their old order and then jump
-    // when applySnapshot() replaces them.
-    windowModel.clear()
+    backgroundRefreshTimer.stop()
+    previewStillsTimer.stop()
+    previewSettleTimer.stop()
+    // Views whose capture has been failing while closed may have backed off
+    // to long delays; try them again soon.
+    var previewKeys = Object.keys(root.previewViews)
+    for (var p = 0; p < previewKeys.length; p++) root.previewViews[previewKeys[p]].retrySoon()
+    // A background snapshot still in flight may predate the latest focus
+    // change, so it must not decide the initial selection.
+    root.discardInFlightSnapshot = snapshotProcess.running
+    // The cards kept from the previous invocation are reused when they show
+    // the same view. They are only shown right away when the background
+    // refresh has caught up with every change since; otherwise they stay
+    // hidden until the new snapshot has reordered them, so workspace previews
+    // never appear in their old order and then jump.
+    var reusable = windowModel.count > 0 && root.modelViewKey === WindowModel.viewKey(nextConfig)
+    root.showingCachedModel = reusable && !root.modelStale
+    if (!reusable) {
+      windowModel.clear()
+      root.modelViewKey = ""
+    }
     root.errorMessage = ""
     root.showingMinimized = false
     root.queuedMoveDelta = 0
     root.chooseInitialSelection = true
+    if (root.showingCachedModel) {
+      // Provisional: applySnapshot() chooses again once the order is confirmed.
+      root.selectedIndex = WindowModel.initialIndex(windowModel.count, nextConfig.direction)
+      root.positionSelection()
+    }
     root.modifierReleasedWhileLoading = commitWasArmed
     root.sawKeyEvent = false
     if (root.runtimeConfig.commitOnModifierRelease && openedViaShortcut)
@@ -157,6 +365,24 @@ Item {
     root.modifierReleasedWhileLoading = false
     root.sawKeyEvent = false
     modifierWatchTimer.stop()
+    root.showingCachedModel = false
+    // Closing usually follows a switch, which changes the MRU order.
+    root.markModelStale()
+  }
+
+  // The order of the kept cards may have changed. While closed, refresh them
+  // in the background so the reordering is done before the next open.
+  function markModelStale() {
+    root.modelStale = true
+    root.staleSerial++
+    if (!root.opened) backgroundRefreshTimer.restart()
+  }
+
+  // Prepare the cards before the first open and after a settings change.
+  function primeModel() {
+    if (root.opened) return
+    root.runtimeConfig = WindowModel.normalizedConfig(root.shellEntry(), {})
+    root.markModelStale()
   }
 
   function dismiss() {
@@ -184,6 +410,7 @@ Item {
     } else {
       snapshotProcess.command = ["hyprctl", "-j", "clients"]
     }
+    root.snapshotSerial = root.staleSerial
     snapshotProcess.running = true
   }
 
@@ -262,6 +489,41 @@ Item {
     return Quickshell.iconPath("application-x-executable", true)
   }
 
+  function registerPreview(key, view) {
+    root.previewViews[key] = view
+    root.previewRevision++
+  }
+
+  function unregisterPreview(key, view) {
+    if (root.previewViews[key] !== view) return
+    delete root.previewViews[key]
+    root.previewRevision++
+  }
+
+  // `revision` is only there so that bindings follow views coming and going.
+  function previewFor(address, revision) {
+    return root.previewViews[WindowModel.previewKey(address)] || null
+  }
+
+  // Frames are only captured while the switcher is open. While it is closed,
+  // take a new still of every window a moment after the cards are refreshed
+  // (previewStillsTimer folds bursts of refreshes into one and lets window
+  // animations finish first), so the next open starts from the current state.
+  // A capture completes the next time Hyprland renders the window's monitor.
+  // A window on a hidden workspace only draws again once a capture hands it a
+  // frame callback, so its first capture can return an older frame; a second
+  // one a moment later (previewSettleTimer) catches up with it.
+  function refreshPreviewStills(hiddenOnly) {
+    var keys = Object.keys(root.previewViews)
+    for (var i = 0; i < keys.length; i++) {
+      var view = root.previewViews[keys[i]]
+      // Views without a frame are retrying and get a fresh one anyway.
+      if (!view || !view.capturable || !view.hasContent) continue
+      if (hiddenOnly && view.onScreen) continue
+      view.captureFrame()
+    }
+  }
+
   function selectedAddress() {
     if (root.selectedIndex < 0 || root.selectedIndex >= windowModel.count) return ""
     return String(windowModel.get(root.selectedIndex).address || "")
@@ -277,6 +539,7 @@ Item {
     var previousIdentity = root.selectedIdentity()
     var entries = []
     var workspaceMode = root.runtimeConfig.switchMode === "workspaces"
+    var allClients = null
     var subject = workspaceMode ? "workspaces" : "clients"
 
     if (exitCode !== 0) {
@@ -288,6 +551,10 @@ Item {
           var clientsSnapshot = combined.clients || []
           var monitorsSnapshot = combined.monitors || []
           root.reconcileMinimizedState(clientsSnapshot)
+          allClients = clientsSnapshot
+          var shownSpecials = WindowModel.shownSpecialWorkspaces(monitorsSnapshot)
+          if (JSON.stringify(shownSpecials) !== JSON.stringify(root.shownSpecialWorkspaces))
+            root.shownSpecialWorkspaces = shownSpecials
           var activeWorkspaceId = Hyprland.focusedWorkspace ? Hyprland.focusedWorkspace.id : NaN
           var workspaceList = WindowModel.filteredWorkspaces(combined.workspaces || [], root.runtimeConfig, activeWorkspaceId, clientsSnapshot).filter(function(workspace) {
             return String(workspace.name || "").indexOf("special:switcharoo_minimized_workspace_") !== 0
@@ -307,19 +574,14 @@ Item {
               if (members.length === 0) continue
               remainingWorkspaces[workspaceKeys[mw]] = minimizedWorkspace
               var parkedWorkspace = members[0].workspace || {}
-              var rawMinimizedLayout = WindowModel.workspaceLayout(clientsSnapshot, monitorsSnapshot, parkedWorkspace.id, members[0].monitor)
-              var minimizedLayout = []
-              for (var ml = 0; ml < rawMinimizedLayout.length; ml++) {
-                var minimizedTile = rawMinimizedLayout[ml]
-                minimizedTile.icon = root.iconFor(minimizedTile.appClass, minimizedTile.pid, minimizedTile.title)
-                minimizedLayout.push(minimizedTile)
-              }
+              var minimizedLayout = root.layoutTiles(WindowModel.workspaceLayout(clientsSnapshot, monitorsSnapshot, parkedWorkspace.id, members[0].monitor))
               entries.push({
                 id: minimizedWorkspace.id,
                 name: minimizedWorkspace.name,
                 windows: members.length,
                 lastwindowtitle: String(members[0].title || ""),
                 monitorID: Number(members[0].monitor || 0),
+                monitorAspect: WindowModel.monitorAspect(monitorsSnapshot, members[0].monitor),
                 layout: minimizedLayout,
                 minimized: true,
                 clientAddresses: addresses
@@ -330,19 +592,14 @@ Item {
           }
           for (var w = 0; !root.showingMinimized && w < workspaceList.length; w++) {
             var ws = workspaceList[w]
-            var rawLayout = WindowModel.workspaceLayout(clientsSnapshot, monitorsSnapshot, ws.id, ws.monitorID)
-            var layout = []
-            for (var t = 0; t < rawLayout.length; t++) {
-              var tile = rawLayout[t]
-              tile.icon = root.iconFor(tile.appClass, tile.pid, tile.title)
-              layout.push(tile)
-            }
+            var layout = root.layoutTiles(WindowModel.workspaceLayout(clientsSnapshot, monitorsSnapshot, ws.id, ws.monitorID))
             entries.push({
               id: Number(ws.id),
               name: String(ws.name || ""),
               windows: Math.max(0, Number(ws.windows || 0)),
               lastwindowtitle: String(ws.lastwindowtitle || ""),
               monitorID: Number(ws.monitorID || 0),
+              monitorAspect: WindowModel.monitorAspect(monitorsSnapshot, ws.monitorID),
               layout: layout,
               minimized: false,
               clientAddresses: clientsSnapshot.filter(function(client) {
@@ -354,6 +611,7 @@ Item {
         } else {
           var clientSnapshot = JSON.parse(String(rawText || "[]"))
           root.reconcileMinimizedState(clientSnapshot)
+          allClients = clientSnapshot
           if (root.showingMinimized) {
             var remainingClients = ({})
             entries = WindowModel.filteredClients(clientSnapshot, { filterBy: [], excludeWorkspaces: [] }).filter(function(client) {
@@ -380,7 +638,7 @@ Item {
       }
     }
 
-    windowModel.clear()
+    var rows = []
     for (var i = 0; i < entries.length; i++) {
       var entry = entries[i]
       var selectionKey = workspaceMode
@@ -394,7 +652,7 @@ Item {
       if (workspaceMode) {
         var windows = Math.max(0, Number(entry.windows || 0))
         var workspaceId = Number(entry.id)
-        windowModel.append({
+        rows.push({
           selectionKey: selectionKey,
           address: "",
           workspaceId: workspaceId,
@@ -407,13 +665,14 @@ Item {
           iconSource: Quickshell.iconPath("preferences-desktop-workspaces", true)
             || Quickshell.iconPath("application-x-executable", true),
           layoutJson: JSON.stringify(entry.layout || []),
+          monitorAspect: Number(entry.monitorAspect || 0),
           minimized: entry.minimized === true,
           clientAddressesJson: JSON.stringify(entry.clientAddresses || [])
         })
       } else {
         var workspace = entry.workspace || {}
         var address = String(entry.address || "")
-        windowModel.append({
+        rows.push({
           selectionKey: selectionKey,
           address: address,
           workspaceId: Number(workspace.id || 0),
@@ -425,11 +684,26 @@ Item {
           monitor: Number(entry.monitor || 0),
           iconSource: root.iconFor(entry.class || entry.initialClass || "", entry.pid, entry.title),
           layoutJson: "[]",
+          monitorAspect: 0,
           minimized: root.showingMinimized,
           clientAddressesJson: "[]"
         })
       }
     }
+    // Update in place rather than clearing: cards that are still present keep
+    // their delegates, so their icons do not have to be loaded again.
+    WindowModel.syncListModel(windowModel, rows, "selectionKey")
+    root.modelViewKey = root.errorMessage === "" && !root.showingMinimized
+      ? WindowModel.viewKey(root.runtimeConfig) : ""
+    if (root.snapshotSerial === root.staleSerial) root.modelStale = false
+    // Which windows to capture does not depend on what this view lists, so
+    // that switching between filters, modes or the minimised view never
+    // finds a window without its still.
+    if (allClients !== null && root.errorMessage === "") {
+      var selection = WindowModel.previewSelection(allClients, root.runtimeConfig, root.shownSpecialWorkspaces)
+      if (!WindowModel.sameKeys(selection, root.previewAddresses)) root.previewAddresses = selection
+    }
+    if (!root.opened) previewStillsTimer.restart()
 
     if (root.chooseInitialSelection) {
       root.selectedIndex = WindowModel.initialIndex(windowModel.count, root.runtimeConfig.direction)
@@ -448,6 +722,8 @@ Item {
     }
 
     root.loading = false
+    root.showingCachedModel = false
+    if (root.opened) root.lastKnownCardWidth = root.calculatedCardWidth
     var queuedMoves = root.queuedMoveDelta
     root.queuedMoveDelta = 0
     while (queuedMoves > 0) {
@@ -459,12 +735,30 @@ Item {
       queuedMoves++
     }
     root.positionSelection()
-    Qt.callLater(function() { keyCatcher.forceActiveFocus() })
+    if (root.opened) Qt.callLater(function() { keyCatcher.forceActiveFocus() })
 
     if (root.modifierReleasedWhileLoading) {
       root.modifierReleasedWhileLoading = false
       Qt.callLater(root.activateSelected)
     }
+  }
+
+  // Only what a tile draws goes into layoutJson. Titles in particular change
+  // all the time, and any change to layoutJson recreates the card's tiles.
+  function layoutTiles(rawLayout) {
+    var tiles = []
+    for (var i = 0; i < rawLayout.length; i++) {
+      var tile = rawLayout[i]
+      tiles.push({
+        x: tile.x,
+        y: tile.y,
+        w: tile.w,
+        h: tile.h,
+        address: tile.address,
+        icon: root.iconFor(tile.appClass, tile.pid, tile.title)
+      })
+    }
+    return tiles
   }
 
   function positionSelection() {
@@ -873,7 +1167,54 @@ Item {
       root.lastKnownCardWidth = root.calculatedCardWidth
   }
 
-  Component.onCompleted: ensureMinimizedStateDir.running = true
+  Component.onCompleted: {
+    ensureMinimizedStateDir.running = true
+    specialWorkspaceQuery.running = true
+    // After the preview pool's views have registered with the buffer manager.
+    Qt.callLater(function() {
+      root.previewWarmup = true
+      previewWarmupTimer.start()
+    })
+  }
+
+  Process {
+    id: specialWorkspaceQuery
+    command: ["hyprctl", "-j", "monitors"]
+    stdout: StdioCollector {
+      onStreamFinished: {
+        try {
+          root.shownSpecialWorkspaces = WindowModel.shownSpecialWorkspaces(JSON.parse(text))
+        } catch (error) {
+          console.warn("Switcharoo: unable to parse Hyprland monitors:", error)
+        }
+      }
+    }
+  }
+
+  Timer {
+    id: previewWarmupTimer
+    interval: 1000
+    onTriggered: root.previewWarmup = false
+  }
+
+  // ScreencopyView can only allocate buffers once a window of this process
+  // has initialised its scene graph, and otherwise waits for the next window
+  // to do so. The switcher's panel stays hidden until the first open, so map
+  // an empty, transparent 1×1 surface briefly at startup. Without it, every
+  // card would show its icon on the first open while capture only starts.
+  PanelWindow {
+    id: previewWarmupWindow
+    visible: root.previewWarmup
+    anchors { left: true; bottom: true }
+    implicitWidth: 1
+    implicitHeight: 1
+    color: "transparent"
+    mask: Region {}
+    exclusionMode: ExclusionMode.Ignore
+    WlrLayershell.namespace: "omarchy-switcharoo-warmup"
+    WlrLayershell.layer: WlrLayer.Background
+    WlrLayershell.keyboardFocus: WlrKeyboardFocus.None
+  }
 
   Process {
     id: ensureMinimizedStateDir
@@ -921,8 +1262,14 @@ Item {
     path: root.shellConfigPath
     watchChanges: true
     printErrors: false
-    onLoaded: root.fileShellConfig = WindowModel.parseShellConfig(text())
-    onLoadFailed: root.fileShellConfig = null
+    onLoaded: {
+      root.fileShellConfig = WindowModel.parseShellConfig(text())
+      root.primeModel()
+    }
+    onLoadFailed: {
+      root.fileShellConfig = null
+      root.primeModel()
+    }
     onFileChanged: reload()
   }
 
@@ -946,10 +1293,17 @@ Item {
       waitForEnd: true
     }
     onExited: function(exitCode) {
+      if (root.discardInFlightSnapshot) {
+        root.discardInFlightSnapshot = false
+        root.refreshPending = false
+        Qt.callLater(root.requestSnapshot)
+        return
+      }
       root.applySnapshot(snapshotOutput.text, exitCode)
       if (root.refreshPending) {
         root.refreshPending = false
-        refreshTimer.restart()
+        if (root.opened) refreshTimer.restart()
+        else backgroundRefreshTimer.restart()
       }
     }
   }
@@ -958,6 +1312,30 @@ Item {
     id: refreshTimer
     interval: 100
     onTriggered: if (root.opened) root.requestSnapshot()
+  }
+
+  Timer {
+    id: backgroundRefreshTimer
+    // Short, so a quick second Alt+Tab already finds the new order, but long
+    // enough to fold the burst of events of a single switch into one refresh.
+    interval: 80
+    onTriggered: if (!root.opened) root.requestSnapshot()
+  }
+
+  Timer {
+    id: previewStillsTimer
+    interval: 400
+    onTriggered: {
+      if (root.opened) return
+      root.refreshPreviewStills(false)
+      previewSettleTimer.restart()
+    }
+  }
+
+  Timer {
+    id: previewSettleTimer
+    interval: 250
+    onTriggered: if (!root.opened) root.refreshPreviewStills(true)
   }
 
   Timer {
@@ -1077,6 +1455,14 @@ Item {
     }
   }
 
+  // Icons resolved before the desktop entries have loaded fall back to theme
+  // icon names. Resolve them again while closed: on open, a changed icon would
+  // recreate the tiles of its card and load every icon in it again.
+  Connections {
+    target: DesktopEntries
+    function onApplicationsChanged() { root.markModelStale() }
+  }
+
   Connections {
     target: Hyprland
     function onRawEvent(event) {
@@ -1085,12 +1471,29 @@ Item {
       // a close confirmation dialog can show up after the switcher commits.
       if (name === "openwindow")
         root.notePopupCandidate("0x" + String(event.data || "").split(",")[0])
-      if (!root.opened) return
-      if ([
-        "openwindow", "closewindow", "windowtitle", "movewindow", "movewindowv2",
-        "workspace", "createworkspace", "destroyworkspace", "moveworkspace", "focusedmon"
-      ].indexOf(name) !== -1)
-        refreshTimer.restart()
+      var structural = [
+        "openwindow", "closewindow", "movewindow", "movewindowv2",
+        "workspace", "createworkspace", "destroyworkspace", "moveworkspace", "focusedmon",
+        "fullscreen", "activespecial"
+      ].indexOf(name) !== -1
+      if (name === "activespecial")
+        root.shownSpecialWorkspaces = WindowModel.withActiveSpecial(root.shownSpecialWorkspaces, event.data)
+      if (root.opened) {
+        if (structural || name === "windowtitle") refreshTimer.restart()
+        return
+      }
+      // While closed, follow whatever changes the order of the kept cards.
+      // Titles are left for the snapshot taken on open: they change far too
+      // often and updating one does not move any card.
+      if (name === "activewindowv2") {
+        // Hyprland repeats this event when the focused window is retitled.
+        var active = String(event.data || "")
+        if (active === root.lastActiveAddress) return
+        root.lastActiveAddress = active
+        root.markModelStale()
+      } else if (structural) {
+        root.markModelStale()
+      }
     }
   }
 
@@ -1103,6 +1506,112 @@ Item {
     WlrLayershell.layer: WlrLayer.Overlay
     WlrLayershell.keyboardFocus: WlrKeyboardFocus.Exclusive
     exclusionMode: ExclusionMode.Ignore
+
+    // Counts presented frames, for PreviewSlot's held copy.
+    Item {
+      id: framesProbe
+      Connections {
+        target: framesProbe.Window.window
+        function onFrameSwapped() { root.panelFrames++ }
+      }
+    }
+
+    // Views wait here while no card shows their window. Being invisible, they
+    // keep their last frame without capturing; the views lent out capture
+    // continuously while the switcher is open.
+    Item {
+      id: previewPool
+      visible: false
+
+      // Registers with the buffer manager at startup even when there are no
+      // windows yet; see previewWarmupWindow.
+      ScreencopyView {}
+    }
+
+    // An Instantiator rather than a Repeater: a Repeater restacks each new
+    // view next to the previous one, which fails while that one is lent out.
+    Instantiator {
+      model: Hyprland.toplevels
+
+      delegate: ScreencopyView {
+        id: preview
+        required property var modelData
+        readonly property string key: WindowModel.previewKey(modelData.address)
+        readonly property string workspaceName: modelData.workspace ? String(modelData.workspace.name || "") : ""
+        readonly property bool capturable: root.previewAddresses[preview.key] === true
+          && WindowModel.isPreviewableWorkspace(preview.workspaceName, root.shownSpecialWorkspaces)
+        // On a workspace shown on a monitor, where its content can change.
+        readonly property bool onScreen: preview.modelData.workspace !== null
+          && (preview.workspaceName.indexOf("special:") === 0
+            ? WindowModel.isPreviewableWorkspace(preview.workspaceName, root.shownSpecialWorkspaces)
+            : preview.modelData.workspace.active === true)
+        property bool recapturing: false
+        // When the current capture session started, or 0 without one.
+        property real sessionStart: 0
+        property int failedAttempts: 0
+        readonly property bool awaitingFrame: WindowModel.captureNeedsRetry(
+          preview.capturable, preview.modelData.wayland !== null, preview.hasContent)
+
+        // The Wayland handle shows up shortly after the toplevel itself.
+        captureSource: preview.capturable && !preview.recapturing ? preview.modelData.wayland : null
+        live: root.opened
+        paintCursor: false
+        // Fit the slot this view is lent to, keeping the window's aspect.
+        constraintSize: parent ? Qt.size(parent.width, parent.height) : Qt.size(0, 0)
+        width: implicitWidth
+        height: implicitHeight
+        x: parent ? Math.round((parent.width - width) / 2) : 0
+        y: parent ? Math.round((parent.height - height) / 2) : 0
+
+        // A capture that fails (Hyprland refuses one when the window was
+        // resized while it was being set up) ends the capture session and
+        // drops the frame, and nothing signals it. For as long as the view
+        // has no frame, start a new session once the current one has had
+        // time to deliver its first frame, backing off between attempts.
+        // The wait counts from the session's start, so a session that is
+        // still on its way to a frame is never cut short.
+        function scheduleRetry() {
+          if (!preview.awaitingFrame) {
+            retryTimer.stop()
+            return
+          }
+          retryTimer.interval = WindowModel.captureRetryWait(
+            preview.sessionStart, preview.failedAttempts, root.opened, Date.now())
+          retryTimer.restart()
+        }
+
+        function retrySoon() {
+          preview.failedAttempts = 0
+          preview.scheduleRetry()
+        }
+
+        onCaptureSourceChanged: {
+          preview.sessionStart = preview.captureSource ? Date.now() : 0
+          preview.scheduleRetry()
+        }
+        onAwaitingFrameChanged: preview.scheduleRetry()
+        onHasContentChanged: if (preview.hasContent) preview.failedAttempts = 0
+        onCapturableChanged: if (!preview.capturable) preview.failedAttempts = 0
+
+        Timer {
+          id: retryTimer
+          onTriggered: {
+            if (!preview.awaitingFrame) return
+            preview.failedAttempts++
+            // Clearing the source ends the session; restoring it starts one.
+            preview.recapturing = true
+            preview.recapturing = false
+          }
+        }
+
+        Component.onCompleted: {
+          preview.parent = previewPool
+          root.registerPreview(preview.key, preview)
+          preview.scheduleRetry()
+        }
+        Component.onDestruction: root.unregisterPreview(preview.key, preview)
+      }
+    }
 
     Rectangle {
       anchors.fill: parent
@@ -1224,11 +1733,13 @@ Item {
 
           GridView {
             id: grid
-            // The initial snapshot is asynchronous.  Keeping the previous
-            // model visible here makes the cards appear to reorder on open.
-            // Refreshes after loading do not set loading, so normal live
-            // updates remain visible without causing a flash.
-            visible: !root.loading
+            // The initial snapshot is asynchronous.  Cards kept from the
+            // previous invocation are only visible meanwhile when they are
+            // known to be current (see open()); showing stale ones makes the
+            // cards appear to reorder on open.  Refreshes after loading do not
+            // set loading, so normal live updates remain visible without
+            // causing a flash.
+            visible: !root.loading || root.showingCachedModel
             anchors.centerIn: parent
             width: Math.min(parent.width, root.gridWidth)
             height: parent.height
@@ -1263,6 +1774,7 @@ Item {
               required property bool specialWorkspace
               required property string iconSource
               required property string layoutJson
+              required property real monitorAspect
 
               readonly property bool selected: index === root.selectedIndex
               readonly property bool workspaceMode: root.runtimeConfig.switchMode === "workspaces"
@@ -1281,41 +1793,63 @@ Item {
                 anchors.fill: parent
 
                 Item {
-                  id: workspaceCanvas
+                  id: canvasArea
                   anchors {
                     fill: parent
                     margins: Style.spacing.md
                     bottomMargin: root.runtimeConfig.showWorkspace ? Style.space(46) : Style.spacing.md
                   }
-                  clip: true
 
-                  Repeater {
-                    model: windowCard.tiles
-                    delegate: Rectangle {
-                      x: workspaceCanvas.width * modelData.x
-                      y: workspaceCanvas.height * modelData.y
-                      width: workspaceCanvas.width * modelData.w
-                      height: workspaceCanvas.height * modelData.h
-                      radius: 2
-                      clip: true
-                      color: windowCard.selected
-                        ? Util.alpha(Color.menu.selectedText, 0.16)
-                        : Util.alpha(Color.menu.text, 0.12)
-                      border.width: 1
-                      border.color: windowCard.selected
-                        ? Util.alpha(Color.menu.selectedText, 0.45)
-                        : Util.alpha(Color.menu.text, 0.28)
+                  // Shaped like the workspace's monitor, so that each tile has
+                  // its window's proportions and a preview fills it.
+                  Item {
+                    id: workspaceCanvas
+                    readonly property var fitted: WindowModel.fitAspect(canvasArea.width, canvasArea.height, windowCard.monitorAspect)
+                    anchors.centerIn: parent
+                    width: Math.floor(workspaceCanvas.fitted.width)
+                    height: Math.floor(workspaceCanvas.fitted.height)
+                    clip: true
 
-                      Image {
-                        anchors.centerIn: parent
-                        width: Math.max(14, Math.min(parent.width, parent.height) * 0.6)
-                        height: width
-                        source: modelData.icon || ""
-                        sourceSize.width: width
-                        sourceSize.height: height
-                        fillMode: Image.PreserveAspectFit
-                        asynchronous: true
-                        smooth: true
+                    Repeater {
+                      model: windowCard.tiles
+                      delegate: Rectangle {
+                        id: tile
+                        x: workspaceCanvas.width * modelData.x
+                        y: workspaceCanvas.height * modelData.y
+                        width: workspaceCanvas.width * modelData.w
+                        height: workspaceCanvas.height * modelData.h
+                        radius: 2
+                        clip: true
+                        color: windowCard.selected
+                          ? Util.alpha(Color.menu.selectedText, 0.16)
+                          : Util.alpha(Color.menu.text, 0.12)
+                        border.width: 1
+                        border.color: windowCard.selected
+                          ? Util.alpha(Color.menu.selectedText, 0.45)
+                          : Util.alpha(Color.menu.text, 0.28)
+
+                        PreviewSlot {
+                          id: tilePreview
+                          anchors.fill: parent
+                          anchors.margins: tile.border.width
+                          view: root.previewFor(modelData.address, root.previewRevision)
+                          pool: previewPool
+                          badgeSource: modelData.icon || ""
+                          badgeSize: Math.round(Math.max(10, Math.min(18, Math.min(tile.width, tile.height) * 0.3)))
+                        }
+
+                        Image {
+                          visible: !tilePreview.showing
+                          anchors.centerIn: parent
+                          width: Math.max(14, Math.min(parent.width, parent.height) * 0.6)
+                          height: width
+                          source: modelData.icon || ""
+                          sourceSize.width: width
+                          sourceSize.height: height
+                          fillMode: Image.PreserveAspectFit
+                          asynchronous: true
+                          smooth: true
+                        }
                       }
                     }
                   }
@@ -1369,9 +1903,47 @@ Item {
                 }
               }
 
-              // Client mode: centered icon and title.
-              Column {
+              // Client mode: the window's preview above its title, or a centred
+              // icon and title while there is no preview.
+              PreviewSlot {
+                id: clientPreview
                 visible: !windowCard.workspaceMode
+                anchors {
+                  top: parent.top
+                  left: parent.left
+                  right: parent.right
+                  bottom: clientPreviewTitle.top
+                  margins: Style.spacing.md
+                  bottomMargin: Style.spacing.sm
+                }
+                view: windowCard.workspaceMode ? null : root.previewFor(windowCard.address, root.previewRevision)
+                pool: previewPool
+                badgeSource: windowCard.iconSource
+                badgeSize: Style.space(22)
+              }
+
+              Text {
+                id: clientPreviewTitle
+                visible: !windowCard.workspaceMode && clientPreview.showing
+                anchors {
+                  left: parent.left
+                  right: parent.right
+                  bottom: parent.bottom
+                  margins: Style.spacing.md
+                }
+                text: windowCard.title
+                textFormat: Text.PlainText
+                color: windowCard.selected ? Color.menu.selectedText : Color.menu.text
+                font.family: Style.font.menuFamily
+                font.pixelSize: Style.font.body
+                font.bold: windowCard.selected
+                horizontalAlignment: Text.AlignHCenter
+                elide: Text.ElideRight
+                maximumLineCount: 1
+              }
+
+              Column {
+                visible: !windowCard.workspaceMode && !clientPreview.showing
                 anchors {
                   left: parent.left
                   right: parent.right
@@ -1384,7 +1956,7 @@ Item {
 
                 Image {
                   anchors.horizontalCenter: parent.horizontalCenter
-                  width: Style.space(58)
+                  width: Math.round(Style.space(58) * root.cellScale)
                   height: width
                   source: windowCard.iconSource
                   sourceSize.width: width

@@ -4,6 +4,12 @@ function clampInteger(value, fallback, minimum, maximum) {
     return Math.max(minimum, Math.min(maximum, parsed));
 }
 
+function clampNumber(value, fallback, minimum, maximum) {
+    var parsed = Number(value);
+    if (value === null || value === "" || !isFinite(parsed)) parsed = fallback;
+    return Math.max(minimum, Math.min(maximum, parsed));
+}
+
 function normalizeFilterName(value) {
     return String(value || "")
         .replace(/-/g, "_")
@@ -111,6 +117,19 @@ function normalizedConfig(entry, payload) {
             pick("showSpecialWorkspaceBadge", "show_special_workspace_badge", true) !== false,
         dimBackdrop: pick("dimBackdrop", "dim_backdrop", false) === true,
         wrapNavigation: pick("wrapNavigation", "wrap", true) !== false,
+        livePreviews: pick("livePreviews", "live_previews", true) !== false,
+        maxLivePreviews: clampInteger(
+            pick("maxLivePreviews", "max_live_previews", 24),
+            24,
+            0,
+            256,
+        ),
+        previewCardScale: clampNumber(
+            pick("previewCardScale", "preview_card_scale", 1.5),
+            1.5,
+            1,
+            4,
+        ),
     };
 }
 
@@ -284,25 +303,75 @@ function filteredWorkspaces(snapshot, config, activeWorkspaceId, clients) {
     return out;
 }
 
+function findMonitor(monitors, monitorId) {
+    var monitorList = Array.isArray(monitors) ? monitors : [];
+    for (var m = 0; m < monitorList.length; m++) {
+        if (monitorList[m] && Number(monitorList[m].id) === Number(monitorId))
+            return monitorList[m];
+    }
+    return null;
+}
+
+// Size of a monitor in layout coordinates, which is what client positions and
+// sizes are reported in: hyprctl gives the mode in pixels, before scaling and
+// before any rotation.
+function logicalMonitorSize(monitor) {
+    if (!monitor || typeof monitor !== "object") return null;
+    var scale = Number(monitor.scale);
+    if (!isFinite(scale) || scale <= 0) scale = 1;
+    var width = Number(monitor.width) / scale;
+    var height = Number(monitor.height) / scale;
+    if (!isFinite(width) || width <= 0 || !isFinite(height) || height <= 0)
+        return null;
+    if (Number(monitor.transform) % 2 === 1)
+        return { width: height, height: width };
+    return { width: width, height: height };
+}
+
+// Width over height of a monitor, or 0 when it is unknown.
+function monitorAspect(monitors, monitorId) {
+    var size = logicalMonitorSize(findMonitor(monitors, monitorId));
+    return size ? size.width / size.height : 0;
+}
+
+// How much to enlarge cards that hold previews: the configured factor, reduced
+// as far as needed for the configured columns and rows to still fit the screen.
+// `limits` are the largest factors that fit in each direction; one that is not
+// a positive number is unknown and ignored. Never below 1.
+function fitCardScale(wanted, limits) {
+    var scale = Number(wanted);
+    if (!isFinite(scale) || scale < 1) scale = 1;
+    var list = Array.isArray(limits) ? limits : [];
+    for (var k = 0; k < list.length; k++) {
+        var limit = Number(list[k]);
+        if (isFinite(limit) && limit > 0 && limit < scale) scale = limit;
+    }
+    return Math.max(1, scale);
+}
+
+// The largest rectangle of the given aspect ratio that fits the available
+// area. An unknown aspect fills the area.
+function fitAspect(availableWidth, availableHeight, aspect) {
+    var width = Math.max(0, Number(availableWidth) || 0);
+    var height = Math.max(0, Number(availableHeight) || 0);
+    var ratio = Number(aspect);
+    if (!isFinite(ratio) || ratio <= 0 || width === 0 || height === 0)
+        return { width: width, height: height };
+    if (width / height > ratio) return { width: height * ratio, height: height };
+    return { width: width, height: width / ratio };
+}
+
 function workspaceLayout(clients, monitors, workspaceId, monitorId) {
     var source = Array.isArray(clients) ? clients : [];
-    var monitorList = Array.isArray(monitors) ? monitors : [];
     var targetId = Number(workspaceId);
-    var monitor = null;
+    var monitor = findMonitor(monitors, monitorId);
+    var size = logicalMonitorSize(monitor);
+    if (!size) return [];
 
-    for (var m = 0; m < monitorList.length; m++) {
-        if (Number(monitorList[m].id) === Number(monitorId)) {
-            monitor = monitorList[m];
-            break;
-        }
-    }
-
-    var width = monitor ? Number(monitor.width) : 0;
-    var height = monitor ? Number(monitor.height) : 0;
-    var monitorX = monitor ? Number(monitor.x) : 0;
-    var monitorY = monitor ? Number(monitor.y) : 0;
-    if (!isFinite(width) || width <= 0 || !isFinite(height) || height <= 0)
-        return [];
+    var width = size.width;
+    var height = size.height;
+    var monitorX = Number(monitor.x) || 0;
+    var monitorY = Number(monitor.y) || 0;
 
     var out = [];
     for (var j = 0; j < source.length; j++) {
@@ -329,6 +398,7 @@ function workspaceLayout(clients, monitors, workspaceId, monitorId) {
             appClass: String(client.class || client.initialClass || ""),
             title: String(client.title || ""),
             pid: Number(client.pid || 0),
+            address: String(client.address || ""),
         });
     }
 
@@ -403,6 +473,180 @@ function terminalCommandFromExec(execString) {
 
 function terminalCommandFromCmdline(cmdline) {
     return terminalCommandFromArgs(String(cmdline || "").split("\x00"));
+}
+
+// Identifies what a snapshot shows, independent of how the switcher was
+// summoned. Cards kept from a previous invocation are only reused when the
+// next one would list the same kind of entries.
+function viewKey(config) {
+    var source = config && typeof config === "object" ? config : {};
+    return JSON.stringify([
+        String(source.switchMode || "clients"),
+        source.filterBy || [],
+        source.excludeWorkspaces || [],
+    ]);
+}
+
+// Bring a ListModel in line with `rows` without recreating the rows that are
+// still present: surviving entries are moved and updated in place, so their
+// delegates (and the icons they have already loaded) are kept.
+function syncListModel(model, rows, keyRole) {
+    for (var i = 0; i < rows.length; i++) {
+        var found = -1;
+        for (var j = i; j < model.count; j++) {
+            if (model.get(j)[keyRole] === rows[i][keyRole]) {
+                found = j;
+                break;
+            }
+        }
+        if (found === -1) {
+            model.insert(i, rows[i]);
+            continue;
+        }
+        if (found !== i) model.move(found, i, 1);
+        model.set(i, rows[i]);
+    }
+    if (model.count > rows.length)
+        model.remove(rows.length, model.count - rows.length);
+}
+
+// Hyprland's IPC reports addresses as "0x55a3…", while Quickshell's
+// HyprlandToplevel.address drops the prefix. Previews are keyed by this form.
+function previewKey(address) {
+    return String(address || "").replace(/^0x/i, "").toLowerCase();
+}
+
+// Windows behind a fullscreen or maximised window are faded out by Hyprland,
+// and a capture of one comes back transparent.
+function hiddenByFullscreen(clients) {
+    var source = Array.isArray(clients) ? clients : [];
+    var fullscreenWorkspaces = {};
+    for (var i = 0; i < source.length; i++) {
+        var client = source[i];
+        if (!client || client.mapped === false || !(Number(client.fullscreen) > 0))
+            continue;
+        fullscreenWorkspaces[String((client.workspace || {}).id)] = true;
+    }
+
+    var hidden = {};
+    for (var j = 0; j < source.length; j++) {
+        var other = source[j];
+        if (!other || other.mapped === false || Number(other.fullscreen) > 0 || other.pinned === true
+            || other.allowedOverFullscreen === true)
+            continue;
+        if (fullscreenWorkspaces[String((other.workspace || {}).id)])
+            hidden[previewKey(other.address)] = true;
+    }
+    return hidden;
+}
+
+// The set of windows to capture previews of, keyed by previewKey(): every
+// mapped window that can be previewed, whatever the current view lists. Empty
+// when previews are off or there are more such windows than the configured
+// cap, in which case every card keeps its icon.
+function previewSelection(clients, config, shownSpecials) {
+    var source = Array.isArray(clients) ? clients : [];
+    var settings = config && typeof config === "object" ? config : {};
+    var selection = {};
+    if (settings.livePreviews === false) return selection;
+
+    var hidden = hiddenByFullscreen(source);
+    var count = 0;
+    for (var i = 0; i < source.length; i++) {
+        var client = source[i];
+        if (!client || client.mapped === false) continue;
+        var address = String(client.address || "");
+        if (!/^0x[0-9a-f]+$/i.test(address)) continue;
+        var key = previewKey(address);
+        if (selection[key] === true || hidden[key]) continue;
+        if (!isPreviewableWorkspace((client.workspace || {}).name, shownSpecials))
+            continue;
+        selection[key] = true;
+        count++;
+    }
+    var limit = Number(settings.maxLivePreviews);
+    if (isFinite(limit) && count > limit) return {};
+    return selection;
+}
+
+// A view whose capture failed has no frame and nothing signals the failure,
+// so it keeps starting new captures for as long as it should have a frame.
+function captureNeedsRetry(capturable, hasHandle, hasContent) {
+    return capturable === true && hasHandle === true && hasContent !== true;
+}
+
+// How long a capture session gets to deliver its first frame before the next
+// attempt, backing off from a first wait that covers a merely slow frame (they
+// have been seen to take 150 ms) to a few seconds for a window that cannot be
+// captured at all. While the switcher is open, attempts stay frequent:
+// failures then mostly come from windows being resized and stop once the
+// animation ends.
+function captureRetryDelay(failedAttempts, opened) {
+    var attempts = Math.max(0, Math.floor(Number(failedAttempts) || 0));
+    var delay = 300 * Math.pow(2, Math.min(attempts, 10));
+    return Math.min(delay, opened === true ? 600 : 5000);
+}
+
+// Milliseconds from `now` until the next attempt, counted from the start of
+// the current session so that one still on its way to a frame is never cut
+// short. A session that started long ago (its frame was dropped later) is
+// retried at once.
+function captureRetryWait(sessionStart, failedAttempts, opened, now) {
+    var start = Number(sessionStart);
+    if (!isFinite(start) || start <= 0) return 0;
+    return Math.max(0, start + captureRetryDelay(failedAttempts, opened) - Number(now));
+}
+
+function sameKeys(left, right) {
+    var leftKeys = Object.keys(left || {}).sort();
+    var rightKeys = Object.keys(right || {}).sort();
+    return leftKeys.join(",") === rightKeys.join(",");
+}
+
+// Special workspaces shown on each monitor, keyed by monitor name, from a
+// `hyprctl -j monitors` snapshot.
+function shownSpecialWorkspaces(monitors) {
+    var source = Array.isArray(monitors) ? monitors : [];
+    var shown = {};
+    for (var i = 0; i < source.length; i++) {
+        var monitor = source[i];
+        var name = String((monitor && monitor.specialWorkspace || {}).name || "");
+        if (monitor && monitor.name && name) shown[String(monitor.name)] = name;
+    }
+    return shown;
+}
+
+// Applies an `activespecial>>WORKSPACE,MONITOR` event. The workspace is empty
+// when the monitor's special workspace was closed. Monitor names cannot hold
+// commas, workspace names can.
+function withActiveSpecial(shown, data) {
+    var text = String(data || "");
+    var comma = text.lastIndexOf(",");
+    var next = {};
+    var current = shown && typeof shown === "object" ? shown : {};
+    for (var key in current) next[key] = current[key];
+    if (comma === -1) return next;
+
+    var workspace = text.slice(0, comma);
+    var monitor = text.slice(comma + 1);
+    if (workspace) next[monitor] = workspace;
+    else delete next[monitor];
+    return next;
+}
+
+// Hyprland captures a window with its workspace's fade applied, so windows on
+// a special workspace that is not shown can come back (nearly) transparent.
+// Only regular workspaces and special workspaces currently shown on a monitor
+// are previewed.
+function isPreviewableWorkspace(name, shownSpecials) {
+    var workspace = String(name || "");
+    if (!workspace) return false;
+    if (workspace.indexOf("special:") !== 0) return true;
+    var shown = shownSpecials && typeof shownSpecials === "object" ? shownSpecials : {};
+    for (var monitor in shown) {
+        if (shown[monitor] === workspace) return true;
+    }
+    return false;
 }
 
 function initialIndex(count, direction) {
