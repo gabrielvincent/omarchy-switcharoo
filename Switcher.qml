@@ -248,7 +248,7 @@ Item {
       z: 1
       width: slot.badgeSize + 4
       height: width
-      radius: 3
+      radius: Math.max(3, Math.round(width * 0.15))
       x: slot.contentRect.x + slot.contentRect.width - width - 2
       y: slot.contentRect.y + slot.contentRect.height - height - 2
       color: Util.alpha(Color.menu.background, 0.8)
@@ -1835,7 +1835,8 @@ Item {
                           view: root.previewFor(modelData.address, root.previewRevision)
                           pool: previewPool
                           badgeSource: modelData.icon || ""
-                          badgeSize: Math.round(Math.max(10, Math.min(18, Math.min(tile.width, tile.height) * 0.3)))
+                          badgeSize: Math.round(Math.min(Math.min(tile.width, tile.height) - 8,
+                            Math.max(30, Math.min(54, Math.min(tile.width, tile.height) * 0.9))))
                         }
 
                         Image {
@@ -1919,7 +1920,7 @@ Item {
                 view: windowCard.workspaceMode ? null : root.previewFor(windowCard.address, root.previewRevision)
                 pool: previewPool
                 badgeSource: windowCard.iconSource
-                badgeSize: Style.space(22)
+                badgeSize: Style.space(66)
               }
 
               Text {
