@@ -72,6 +72,13 @@ Item {
   // means a captured frame survives delegates being recreated: model clears,
   // tile layouts changing, cards scrolling out of view.
   property var previewAddresses: ({})
+  // A capture holds two buffers of its window's full size, so only some of
+  // the windows in previewAddresses have one: see updatePreviewGrants().
+  // previewCosts estimates each window's buffers in bytes.
+  property var previewCosts: ({})
+  property var previewGrants: ({})
+  // Quickshell only fills this list in once something reads it.
+  readonly property var hyprlandMonitors: Hyprland.monitors.values
   property var previewViews: ({})
   property int previewRevision: 0
   property var shownSpecialWorkspaces: ({})
@@ -108,6 +115,7 @@ Item {
   readonly property int widthLimitedColumns: Math.max(1, Math.floor(root.availableGridWidth / root.cellWidth))
   readonly property int columns: Math.max(1, Math.min(runtimeConfig.itemsPerRow, widthLimitedColumns, Math.max(1, windowCount)))
   readonly property int visualColumns: Math.max(1, Math.min(columns, Math.floor(Math.max(0, grid.width) / cellWidth)))
+  onVisualColumnsChanged: if (root.opened) previewGrantsTimer.restart()
   readonly property int rows: Math.max(1, Math.ceil(windowCount / visualColumns))
   readonly property int visibleRows: Math.min(rows, runtimeConfig.maxVisibleRows)
   readonly property int gridWidth: columns * cellWidth
@@ -354,11 +362,15 @@ Item {
     else
       modifierWatchTimer.stop()
     root.requestSnapshot()
+    previewGrantsTimer.restart()
     Qt.callLater(function() { keyCatcher.forceActiveFocus() })
   }
 
   function close() {
     root.opened = false
+    previewGrantsTimer.stop()
+    // Back to the captures the next open starts with.
+    root.updatePreviewGrants()
     root.loading = false
     root.queuedMoveDelta = 0
     root.showingMinimized = false
@@ -505,6 +517,42 @@ Item {
     return root.previewViews[WindowModel.previewKey(address)] || null
   }
 
+  // Decides which windows hold a capture. Only those on the cards in view
+  // do: while closed, the cards the next open shows first, so that it starts
+  // with their stills. Among these, cards are served in order for as long as
+  // the estimated buffers fit in previewMemoryLimit. Every other capture is
+  // released, which frees its buffers, and its window shows its icon until
+  // its card comes into view. While open, captures already running are kept
+  // as far as the limit allows, so that scrolling back does not restart them.
+  function updatePreviewGrants() {
+    var firstRow = 0
+    var lastRow = root.runtimeConfig.maxVisibleRows - 1
+    var perRow = root.runtimeConfig.itemsPerRow
+    if (root.opened && grid.cellHeight > 0 && grid.height > 0) {
+      perRow = root.visualColumns
+      // A row of which only a sliver shows does not count as in view.
+      var sliver = Math.floor(grid.cellHeight / 8)
+      firstRow = Math.floor(Math.max(0, grid.contentY + sliver) / grid.cellHeight)
+      lastRow = Math.floor(Math.max(0, grid.contentY + grid.height - 1 - sliver) / grid.cellHeight)
+    }
+    var range = WindowModel.cardRange(windowModel.count, perRow, firstRow, lastRow)
+    var wanted = []
+    for (var i = range.first; i < range.end; i++) {
+      var row = windowModel.get(i)
+      if (row.address) wanted.push(WindowModel.previewKey(row.address))
+      var tiles = []
+      try {
+        tiles = JSON.parse(row.layoutJson || "[]")
+      } catch (error) {
+        tiles = []
+      }
+      for (var t = 0; t < tiles.length; t++) wanted.push(WindowModel.previewKey(tiles[t].address))
+    }
+    if (root.opened) wanted = wanted.concat(Object.keys(root.previewGrants))
+    var grants = WindowModel.previewGrants(wanted, root.previewCosts, root.runtimeConfig.previewMemoryLimit * 1048576)
+    if (!WindowModel.sameKeys(grants, root.previewGrants)) root.previewGrants = grants
+  }
+
   // Frames are only captured while the switcher is open. While it is closed,
   // take a new still of every window a moment after the cards are refreshed
   // (previewStillsTimer folds bursts of refreshes into one and lets window
@@ -540,6 +588,7 @@ Item {
     var entries = []
     var workspaceMode = root.runtimeConfig.switchMode === "workspaces"
     var allClients = null
+    var allMonitors = null
     var subject = workspaceMode ? "workspaces" : "clients"
 
     if (exitCode !== 0) {
@@ -552,6 +601,7 @@ Item {
           var monitorsSnapshot = combined.monitors || []
           root.reconcileMinimizedState(clientsSnapshot)
           allClients = clientsSnapshot
+          allMonitors = monitorsSnapshot
           var shownSpecials = WindowModel.shownSpecialWorkspaces(monitorsSnapshot)
           if (JSON.stringify(shownSpecials) !== JSON.stringify(root.shownSpecialWorkspaces))
             root.shownSpecialWorkspaces = shownSpecials
@@ -696,13 +746,14 @@ Item {
     root.modelViewKey = root.errorMessage === "" && !root.showingMinimized
       ? WindowModel.viewKey(root.runtimeConfig) : ""
     if (root.snapshotSerial === root.staleSerial) root.modelStale = false
-    // Which windows to capture does not depend on what this view lists, so
-    // that switching between filters, modes or the minimised view never
-    // finds a window without its still.
+    // Which windows can be previewed does not depend on what this view
+    // lists; which of them are captured does, see updatePreviewGrants().
     if (allClients !== null && root.errorMessage === "") {
       var selection = WindowModel.previewSelection(allClients, root.runtimeConfig, root.shownSpecialWorkspaces)
       if (!WindowModel.sameKeys(selection, root.previewAddresses)) root.previewAddresses = selection
+      root.previewCosts = WindowModel.previewCosts(allClients, selection, allMonitors || root.hyprlandMonitors)
     }
+    root.updatePreviewGrants()
     if (!root.opened) previewStillsTimer.restart()
 
     if (root.chooseInitialSelection) {
@@ -1322,6 +1373,13 @@ Item {
     onTriggered: if (!root.opened) root.requestSnapshot()
   }
 
+  // Folds the many scroll positions of one move into a single update.
+  Timer {
+    id: previewGrantsTimer
+    interval: 0
+    onTriggered: root.updatePreviewGrants()
+  }
+
   Timer {
     id: previewStillsTimer
     interval: 400
@@ -1518,7 +1576,8 @@ Item {
 
     // Views wait here while no card shows their window. Being invisible, they
     // keep their last frame without capturing; the views lent out capture
-    // continuously while the switcher is open.
+    // continuously while the switcher is open. A view only has a capture, and
+    // with it a frame, while its window is in previewGrants.
     Item {
       id: previewPool
       visible: false
@@ -1538,7 +1597,7 @@ Item {
         required property var modelData
         readonly property string key: WindowModel.previewKey(modelData.address)
         readonly property string workspaceName: modelData.workspace ? String(modelData.workspace.name || "") : ""
-        readonly property bool capturable: root.previewAddresses[preview.key] === true
+        readonly property bool capturable: root.previewGrants[preview.key] === true
           && WindowModel.isPreviewableWorkspace(preview.workspaceName, root.shownSpecialWorkspaces)
         // On a workspace shown on a monitor, where its content can change.
         readonly property bool onScreen: preview.modelData.workspace !== null
@@ -1748,6 +1807,9 @@ Item {
             cellWidth: root.cellWidth
             cellHeight: root.cellHeight
             boundsBehavior: Flickable.StopAtBounds
+            // The cards in view decide which windows are captured.
+            onContentYChanged: if (root.opened) previewGrantsTimer.restart()
+            onHeightChanged: if (root.opened) previewGrantsTimer.restart()
 
             ScrollBar.vertical: ScrollBar {
               policy: grid.contentHeight > grid.height ? ScrollBar.AlwaysOn : ScrollBar.AlwaysOff

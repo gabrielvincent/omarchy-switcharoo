@@ -130,6 +130,12 @@ function normalizedConfig(entry, payload) {
             1,
             4,
         ),
+        previewMemoryLimit: clampInteger(
+            pick("previewMemoryLimit", "preview_memory_limit", 512),
+            512,
+            16,
+            16384,
+        ),
     };
 }
 
@@ -567,6 +573,77 @@ function previewSelection(clients, config, shownSpecials) {
     var limit = Number(settings.maxLivePreviews);
     if (isFinite(limit) && count > limit) return {};
     return selection;
+}
+
+// Bytes a window's capture holds on to, keyed by previewKey(), for the windows
+// in `selection`. A capture keeps two buffers of the window's size in pixels:
+// its size as hyprctl reports it, times the scale of its monitor. `monitors`
+// is a list of objects with an id and a scale: an array or a QML list.
+function previewCosts(clients, selection, monitors) {
+    var source = Array.isArray(clients) ? clients : [];
+    var wanted = selection && typeof selection === "object" ? selection : {};
+    var screens = monitors && typeof monitors === "object" ? monitors : [];
+    var screenCount = Math.max(0, Math.floor(Number(screens.length) || 0));
+    var scales = {};
+    var largestScale = 1;
+    for (var m = 0; m < screenCount; m++) {
+        var scale = Number(screens[m] && screens[m].scale);
+        if (!isFinite(scale) || scale <= 0) continue;
+        scales[String(screens[m].id)] = scale;
+        if (scale > largestScale) largestScale = scale;
+    }
+
+    var costs = {};
+    for (var i = 0; i < source.length; i++) {
+        var client = source[i];
+        if (!client) continue;
+        var key = previewKey(client.address);
+        if (wanted[key] !== true) continue;
+        var size = Array.isArray(client.size) ? client.size : [];
+        // A window on a monitor that is not listed is counted at the largest
+        // scale in use, so that it is never underestimated.
+        var factor = scales[String(client.monitor)] || largestScale;
+        var width = Math.max(1, Math.ceil((Number(size[0]) || 0) * factor));
+        var height = Math.max(1, Math.ceil((Number(size[1]) || 0) * factor));
+        costs[key] = width * height * 4 * 2;
+    }
+    return costs;
+}
+
+// The windows that may hold a capture, keyed by previewKey(): those of
+// `wanted`, a list of keys in order of priority, for as long as their costs
+// add up to no more than `limitBytes`. A window that no longer fits is passed
+// over and smaller ones after it can still be granted. Windows without a
+// known cost are not captured.
+function previewGrants(wanted, costs, limitBytes) {
+    var keys = Array.isArray(wanted) ? wanted : [];
+    var known = costs && typeof costs === "object" ? costs : {};
+    var limit = Number(limitBytes);
+    var grants = {};
+    if (!isFinite(limit) || limit <= 0) return grants;
+
+    var total = 0;
+    for (var i = 0; i < keys.length; i++) {
+        var key = String(keys[i] || "");
+        if (!key || grants[key] === true) continue;
+        var cost = Number(known[key]);
+        if (!isFinite(cost) || cost <= 0 || total + cost > limit) continue;
+        grants[key] = true;
+        total += cost;
+    }
+    return grants;
+}
+
+// The indices of the cards in the given rows of the grid, as [first, end).
+function cardRange(count, perRow, firstRow, lastRow) {
+    var total = Math.max(0, Math.floor(Number(count) || 0));
+    var columns = Math.max(1, Math.floor(Number(perRow) || 1));
+    var first = Math.max(0, Math.floor(Number(firstRow) || 0));
+    var last = Math.max(first, Math.floor(Number(lastRow) || 0));
+    return {
+        first: Math.min(total, first * columns),
+        end: Math.min(total, (last + 1) * columns),
+    };
 }
 
 // A view whose capture failed has no frame and nothing signals the failure,

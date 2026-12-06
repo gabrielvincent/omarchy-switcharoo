@@ -95,6 +95,7 @@ Third-party plugin settings live on the plugin entry in `~/.config/omarchy/shell
   "wrapNavigation": true,
   "livePreviews": true,
   "maxLivePreviews": 24,
+  "previewMemoryLimit": 512,
   "previewCardScale": 1.5
 }
 ```
@@ -115,7 +116,8 @@ Supported settings:
 | `wrapNavigation` | `true` | Wrap at grid edges. |
 | `commitOnModifierRelease` | `true` | Focus selection when Alt is released. |
 | `livePreviews` | `true` | Show a live preview of each window, with its app icon as a badge in the corner, instead of the app icon alone. Windows on a special workspace that is not shown (minimised ones, for example) and windows hidden behind a fullscreen window show their icon instead, as does a window in the moment between opening and its first frame. |
-| `maxLivePreviews` | `24` | Show previews only while there are at most this many windows that can be previewed (0–256), counting every window on every workspace, whatever the switcher lists; above it, every card shows icons. Each previewed window keeps two full-size frame buffers, also while the switcher is closed, so that its last frame can be shown at once on the next open: about 66 MB for a fullscreen 4K window, so 24 such windows hold about 1.6 GB. Lower this setting to bound that memory. |
+| `maxLivePreviews` | `24` | Show previews only while there are at most this many windows that can be previewed (0–256), counting every window on every workspace, whatever the switcher lists; above it, every card shows icons. |
+| `previewMemoryLimit` | `512` | The most memory, in MB, that window captures may hold (16–16384). A captured window keeps two frame buffers of its full size: about 66 MB for a fullscreen 4K window, 17 MB for a fullscreen 1080p one. Only the windows on the cards in view are captured; while the switcher is closed, those on its first page of cards (`itemsPerRow` × `maxVisibleRows`), so that the next open starts with their last frame. Cards are served in order until the limit is reached. Every other capture is released: those windows show their icon, until their card scrolls into view or for as long as they do not fit in the limit. |
 | `previewCardScale` | `1.5` | How much larger the cards are while they show previews (1–4; `1` keeps the icon-card size). The factor is reduced when `itemsPerRow` columns or `maxVisibleRows` rows of enlarged cards would not fit the screen. |
 
 A summon payload can temporarily override any setting. For example:

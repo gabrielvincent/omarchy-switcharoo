@@ -157,6 +157,12 @@ TestCase {
     compare(WindowModel.normalizedConfig({ previewCardScale: 0.5 }, {}).previewCardScale, 1)
     compare(WindowModel.normalizedConfig({ previewCardScale: 9 }, {}).previewCardScale, 4)
     compare(WindowModel.normalizedConfig({ previewCardScale: "big" }, {}).previewCardScale, 1.5)
+    compare(defaults.previewMemoryLimit, 512)
+    compare(WindowModel.normalizedConfig({ previewMemoryLimit: 256 }, {}).previewMemoryLimit, 256)
+    compare(WindowModel.normalizedConfig({}, { preview_memory_limit: "1024" }).previewMemoryLimit, 1024)
+    compare(WindowModel.normalizedConfig({ previewMemoryLimit: 0 }, {}).previewMemoryLimit, 16)
+    compare(WindowModel.normalizedConfig({ previewMemoryLimit: 99999 }, {}).previewMemoryLimit, 16384)
+    compare(WindowModel.normalizedConfig({ previewMemoryLimit: "lots" }, {}).previewMemoryLimit, 512)
   }
 
   function test_terminalCommandParsing() {
@@ -243,6 +249,63 @@ TestCase {
     compare(WindowModel.previewKey("55a325a9b720"), "55a325a9b720")
     compare(WindowModel.previewKey(""), "")
     compare(WindowModel.previewKey(undefined), "")
+  }
+
+  function test_previewCosts() {
+    var clients = [
+      { address: "0xA", size: [1920, 1080], monitor: 0 },
+      { address: "0xb", size: [1280, 720], monitor: 1 },
+      { address: "0xc", size: [100.5, 50], monitor: 7 },
+      { address: "0xd", size: [800, 600], monitor: 0 },
+      { address: "0xe", monitor: 0 },
+      null
+    ]
+    var selection = { a: true, b: true, c: true, e: true }
+    var monitors = [{ id: 0, scale: 1 }, { id: 1, scale: 1.5 }, { id: 2, scale: "x" }]
+    var costs = WindowModel.previewCosts(clients, selection, monitors)
+    compare(Object.keys(costs).sort().join(","), "a,b,c,e")
+    compare(costs.a, 1920 * 1080 * 8)
+    compare(costs.b, 1920 * 1080 * 8)
+    // Unknown monitor: the largest scale in use.
+    compare(costs.c, 151 * 75 * 8)
+    compare(costs.e, 8)
+    compare(WindowModel.previewCosts(clients, { a: true }, null).a, 1920 * 1080 * 8)
+    // Lists that are not arrays are read by their length.
+    compare(WindowModel.previewCosts(clients, { a: true }, { length: 1, 0: { id: 0, scale: 2 } }).a, 3840 * 2160 * 8)
+    compare(WindowModel.previewCosts(clients, { a: true }, { length: "x" }).a, 1920 * 1080 * 8)
+    compare(Object.keys(WindowModel.previewCosts(null, selection, monitors)).length, 0)
+  }
+
+  function test_previewGrants() {
+    var costs = { a: 40, b: 40, c: 40, d: 10, e: 0 }
+    compare(Object.keys(WindowModel.previewGrants(["a", "b", "c", "d"], costs, 200)).join(","), "a,b,c,d")
+    // In order of priority; a window that does not fit is passed over.
+    compare(Object.keys(WindowModel.previewGrants(["a", "b", "c", "d"], costs, 90)).join(","), "a,b,d")
+    compare(Object.keys(WindowModel.previewGrants(["c", "a", "c", "b"], costs, 80)).join(","), "c,a")
+    compare(Object.keys(WindowModel.previewGrants(["a"], costs, 39)).length, 0)
+    // Windows without a known cost are left out.
+    compare(Object.keys(WindowModel.previewGrants(["x", "e", "", "d"], costs, 200)).join(","), "d")
+    compare(Object.keys(WindowModel.previewGrants(["a"], costs, 0)).length, 0)
+    compare(Object.keys(WindowModel.previewGrants(null, costs, 100)).length, 0)
+    compare(Object.keys(WindowModel.previewGrants(["a"], null, 100)).length, 0)
+  }
+
+  function test_cardRange() {
+    var first = WindowModel.cardRange(30, 4, 0, 2)
+    compare(first.first, 0)
+    compare(first.end, 12)
+    var scrolled = WindowModel.cardRange(30, 4, 6, 8)
+    compare(scrolled.first, 24)
+    compare(scrolled.end, 30)
+    var few = WindowModel.cardRange(3, 4, 0, 2)
+    compare(few.first, 0)
+    compare(few.end, 3)
+    var past = WindowModel.cardRange(3, 4, 5, 2)
+    compare(past.first, 3)
+    compare(past.end, 3)
+    var odd = WindowModel.cardRange(10, 0, -2, "x")
+    compare(odd.first, 0)
+    compare(odd.end, 1)
   }
 
   function test_previewSelection() {
