@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Controls
 import QtQuick.Layouts
+import QtQuick.Shapes
 import Quickshell
 import Quickshell.Hyprland
 import Quickshell.Io
@@ -77,6 +78,11 @@ Item {
   // previewCosts estimates each window's buffers in bytes.
   property var previewCosts: ({})
   property var previewGrants: ({})
+  // Windows Hyprland keeps out of screen sharing, keyed like the above. They
+  // are not captured and show a placeholder; see requestProtection().
+  property var protectedWindows: ({})
+  property var protectionAsked: []
+  property bool protectionPending: false
   // Quickshell only fills this list in once something reads it.
   readonly property var hyprlandMonitors: Hyprland.monitors.values
   property var previewViews: ({})
@@ -138,6 +144,10 @@ Item {
     property Item pool: null
     property string badgeSource: ""
     property real badgeSize: 16
+    // The window is kept out of screen sharing: a placeholder of the given
+    // proportions stands in for its preview.
+    property bool masked: false
+    property real maskedAspect: 0
     property ScreencopyView lent: null
     readonly property bool lentHere: slot.view !== null && slot.view.parent === slot
     readonly property bool live: slot.lentHere && slot.view.hasContent
@@ -156,10 +166,11 @@ Item {
     // is hidden, also across frames dropped and recovered in between.
     property bool heldReady: false
     property real heldAspect: 0
-    readonly property bool showing: slot.live
+    readonly property bool showing: slot.masked || slot.live
       || (slot.holding && root.opened && slot.lentHere && slot.view.capturable)
-    readonly property real aspect: slot.live && slot.view.sourceSize.height > 0
-      ? slot.view.sourceSize.width / slot.view.sourceSize.height : slot.heldAspect
+    readonly property real aspect: slot.masked ? slot.maskedAspect
+      : slot.live && slot.view.sourceSize.height > 0
+        ? slot.view.sourceSize.width / slot.view.sourceSize.height : slot.heldAspect
     readonly property var fitted: WindowModel.fitAspect(slot.width, slot.height, slot.aspect)
     readonly property rect contentRect: Qt.rect(
       Math.round((slot.width - slot.fitted.width) / 2), Math.round((slot.height - slot.fitted.height) / 2),
@@ -237,8 +248,8 @@ Item {
       clip: true
       x: slot.contentRect.x
       y: slot.contentRect.y
-      width: slot.holding ? slot.contentRect.width : 0
-      height: slot.holding ? slot.contentRect.height : 0
+      width: slot.holding && !slot.masked ? slot.contentRect.width : 0
+      height: slot.holding && !slot.masked ? slot.contentRect.height : 0
 
       ShaderEffectSource {
         id: heldFrame
@@ -250,10 +261,56 @@ Item {
       }
     }
 
+    // Stands in for a protected window: greyed out, with a closed eye. It is
+    // opaque and above the view, should that still hold a frame.
+    Rectangle {
+      id: mask
+      visible: slot.masked
+      z: 1
+      x: slot.contentRect.x
+      y: slot.contentRect.y
+      width: slot.contentRect.width
+      height: slot.contentRect.height
+      radius: 2
+      color: Util.mix(Color.menu.background, Color.menu.text, 0.22)
+
+      readonly property var eye: WindowModel.maskIconRect(mask.width, mask.height,
+        slot.badgeSource !== "" ? slot.badgeSize + 8 : 0)
+
+      Shape {
+        visible: mask.eye.size > 0
+        x: mask.eye.x
+        y: mask.eye.y
+        // Drawn on a 24 by 24 grid.
+        width: 24
+        height: 24
+        scale: mask.eye.size / 24
+        transformOrigin: Item.TopLeft
+        preferredRendererType: Shape.CurveRenderer
+
+        ShapePath {
+          strokeColor: Util.mix(Color.menu.background, Color.menu.text, 0.7)
+          strokeWidth: 2
+          fillColor: "transparent"
+          capStyle: ShapePath.RoundCap
+          joinStyle: ShapePath.RoundJoin
+          // The lid, and five lashes below it.
+          PathSvg {
+            path: "M 2.5 7.25 Q 12 18.25 21.5 7.25"
+              + " M 12 12.75 L 12 16.75"
+              + " M 7.6 11.45 L 5.9 14.85"
+              + " M 16.4 11.45 L 18.1 14.85"
+              + " M 4.2 9.05 L 1.8 11.45"
+              + " M 19.8 9.05 L 22.2 11.45"
+          }
+        }
+      }
+    }
+
     // The app icon, as a badge in the preview's bottom-right corner.
     Rectangle {
       visible: slot.showing && slot.badgeSource !== ""
-      z: 1
+      z: 2
       width: slot.badgeSize + 4
       height: width
       radius: Math.max(3, Math.round(width * 0.15))
@@ -549,8 +606,41 @@ Item {
       for (var t = 0; t < tiles.length; t++) wanted.push(WindowModel.previewKey(tiles[t].address))
     }
     if (root.opened) wanted = wanted.concat(Object.keys(root.previewGrants))
+    wanted = wanted.filter(function(key) { return root.protectedWindows[key] !== true })
     var grants = WindowModel.previewGrants(wanted, root.previewCosts, root.runtimeConfig.previewMemoryLimit * 1048576)
     if (!WindowModel.sameKeys(grants, root.previewGrants)) root.previewGrants = grants
+  }
+
+  // Asks Hyprland which of the previewable windows are kept out of screen
+  // sharing. The answer comes a moment after the snapshot that asked; until
+  // then a window counts as what it was before, and a new one as unprotected:
+  // Hyprland blanks the capture of a protected window itself, so nothing of
+  // it shows meanwhile either.
+  function requestProtection() {
+    if (protectionProcess.running) {
+      root.protectionPending = true
+      return
+    }
+    root.protectionPending = false
+    var query = WindowModel.protectionQuery(root.previewAddresses)
+    if (query.keys.length === 0) {
+      root.applyProtection({})
+      return
+    }
+    root.protectionAsked = query.keys
+    protectionProcess.command = ["hyprctl", "-j", "--batch", query.request]
+    protectionProcess.running = true
+  }
+
+  function applyProtection(found) {
+    if (WindowModel.sameKeys(found, root.protectedWindows)) return
+    root.protectedWindows = found
+    root.updatePreviewGrants()
+  }
+
+  function isMasked(address) {
+    var key = WindowModel.previewKey(address)
+    return root.previewAddresses[key] === true && root.protectedWindows[key] === true
   }
 
   // Frames are only captured while the switcher is open. While it is closed,
@@ -716,6 +806,7 @@ Item {
             || Quickshell.iconPath("application-x-executable", true),
           layoutJson: JSON.stringify(entry.layout || []),
           monitorAspect: Number(entry.monitorAspect || 0),
+          windowAspect: 0,
           minimized: entry.minimized === true,
           clientAddressesJson: JSON.stringify(entry.clientAddresses || [])
         })
@@ -735,6 +826,7 @@ Item {
           iconSource: root.iconFor(entry.class || entry.initialClass || "", entry.pid, entry.title),
           layoutJson: "[]",
           monitorAspect: 0,
+          windowAspect: WindowModel.windowAspect(entry.size),
           minimized: root.showingMinimized,
           clientAddressesJson: "[]"
         })
@@ -752,6 +844,7 @@ Item {
       var selection = WindowModel.previewSelection(allClients, root.runtimeConfig, root.shownSpecialWorkspaces)
       if (!WindowModel.sameKeys(selection, root.previewAddresses)) root.previewAddresses = selection
       root.previewCosts = WindowModel.previewCosts(allClients, selection, allMonitors || root.hyprlandMonitors)
+      root.requestProtection()
     }
     root.updatePreviewGrants()
     if (!root.opened) previewStillsTimer.restart()
@@ -1359,6 +1452,22 @@ Item {
     }
   }
 
+  Process {
+    id: protectionProcess
+    command: []
+    stdout: StdioCollector {
+      id: protectionOutput
+      waitForEnd: true
+    }
+    onExited: function(exitCode) {
+      var found = exitCode === 0
+        ? WindowModel.protectedWindows(root.protectionAsked, protectionOutput.text) : null
+      // Keep what was known when the answer is unusable.
+      if (found !== null) root.applyProtection(found)
+      if (root.protectionPending) root.requestProtection()
+    }
+  }
+
   Timer {
     id: refreshTimer
     interval: 100
@@ -1837,6 +1946,7 @@ Item {
               required property string iconSource
               required property string layoutJson
               required property real monitorAspect
+              required property real windowAspect
 
               readonly property bool selected: index === root.selectedIndex
               readonly property bool workspaceMode: root.runtimeConfig.switchMode === "workspaces"
@@ -1896,6 +2006,7 @@ Item {
                           anchors.margins: tile.border.width
                           view: root.previewFor(modelData.address, root.previewRevision)
                           pool: previewPool
+                          masked: root.isMasked(modelData.address)
                           badgeSource: modelData.icon || ""
                           badgeSize: Math.round(Math.min(Math.min(tile.width, tile.height) - 8,
                             Math.max(30, Math.min(54, Math.min(tile.width, tile.height) * 0.9))))
@@ -1981,6 +2092,8 @@ Item {
                 }
                 view: windowCard.workspaceMode ? null : root.previewFor(windowCard.address, root.previewRevision)
                 pool: previewPool
+                masked: !windowCard.workspaceMode && root.isMasked(windowCard.address)
+                maskedAspect: windowCard.windowAspect
                 badgeSource: windowCard.iconSource
                 badgeSize: Style.space(66)
               }

@@ -646,6 +646,78 @@ function cardRange(count, perRow, firstRow, lastRow) {
     };
 }
 
+// Hyprland keeps some windows out of screen sharing (the no_screen_share
+// window rule, as set for password managers) and hands out a blank capture
+// of them. Which ones is only told per window: this is the hyprctl --batch
+// request asking about the windows in `selection`, and `keys` lists them in
+// the order of the answers.
+function protectionQuery(selection) {
+    var keys = [];
+    var source = selection && typeof selection === "object" ? Object.keys(selection) : [];
+    for (var i = 0; i < source.length; i++) {
+        if (selection[source[i]] === true && /^[0-9a-f]+$/.test(source[i])) keys.push(source[i]);
+    }
+    keys.sort();
+    var commands = [];
+    for (var k = 0; k < keys.length; k++)
+        commands.push("getprop address:0x" + keys[k] + " no_screen_share");
+    return { keys: keys, request: commands.join(" ; ") };
+}
+
+// The protected windows among `keys`, keyed by previewKey(), from the output
+// of `hyprctl -j --batch` for protectionQuery(): one answer per window,
+// separated by blank lines. A window that is gone, or a Hyprland that does not
+// know the property, answers in plain text and counts as unprotected. Null
+// when the answers cannot be matched to the windows.
+function protectedWindows(keys, output) {
+    var asked = Array.isArray(keys) ? keys : [];
+    var text = String(output || "").trim();
+    var answers = text === "" ? [] : text.split(/\n\s*\n/);
+    if (answers.length !== asked.length) return null;
+    var found = {};
+    for (var i = 0; i < asked.length; i++) {
+        var answer = null;
+        try { answer = JSON.parse(answers[i]); } catch (error) { answer = null; }
+        if (answer && answer.no_screen_share === true) found[String(asked[i])] = true;
+    }
+    return found;
+}
+
+// A window's width over its height, from its size as hyprctl reports it, or 0.
+function windowAspect(size) {
+    var width = Array.isArray(size) ? Number(size[0]) : 0;
+    var height = Array.isArray(size) ? Number(size[1]) : 0;
+    if (!isFinite(width) || !isFinite(height) || width <= 0 || height <= 0) return 0;
+    return width / height;
+}
+
+// Where the closed eye goes on the placeholder of a protected window: centred,
+// or, where the app icon badge in the bottom-right corner is in the way,
+// centred in the larger of the areas beside and above the badge. `badge` is
+// the side of the badge including its margin. A size of 0 means no room.
+function maskIconRect(width, height, badge) {
+    var w = Math.max(0, Number(width) || 0);
+    var h = Math.max(0, Number(height) || 0);
+    var b = Math.max(0, Number(badge) || 0);
+    var size = Math.min(w, h) * 0.5;
+    var area = { x: 0, y: 0, width: w, height: h };
+    var clearBeside = (w + size) / 2 <= w - b;
+    var clearAbove = (h + size) / 2 <= h - b;
+    if (b > 0 && !clearBeside && !clearAbove) {
+        var beside = Math.max(0, w - b);
+        var above = Math.max(0, h - b);
+        if (beside * h >= w * above) area.width = beside;
+        else area.height = above;
+        size = Math.min(size, Math.min(area.width, area.height) * 0.8);
+    }
+    if (size < 6) return { x: 0, y: 0, size: 0 };
+    return {
+        x: Math.round(area.x + (area.width - size) / 2),
+        y: Math.round(area.y + (area.height - size) / 2),
+        size: Math.round(size)
+    };
+}
+
 // A view whose capture failed has no frame and nothing signals the failure,
 // so it keeps starting new captures for as long as it should have a frame.
 function captureNeedsRetry(capturable, hasHandle, hasContent) {

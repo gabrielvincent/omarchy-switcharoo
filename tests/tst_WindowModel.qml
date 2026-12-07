@@ -308,6 +308,66 @@ TestCase {
     compare(odd.end, 1)
   }
 
+  function test_protectionQuery() {
+    var query = WindowModel.protectionQuery({ "b2": true, "a1": true, "c3": false, "not hex": true })
+    compare(query.keys.join(","), "a1,b2")
+    compare(query.request,
+      "getprop address:0xa1 no_screen_share ; getprop address:0xb2 no_screen_share")
+    compare(WindowModel.protectionQuery({}).keys.length, 0)
+    compare(WindowModel.protectionQuery(undefined).request, "")
+  }
+
+  function test_protectedWindows() {
+    // What `hyprctl -j --batch` prints: an answer per window, blank lines
+    // in between, plain text for a window that is gone.
+    var output = '{"no_screen_share": false}\n\n\n{"no_screen_share": true}\n\n\nwindow not found\n'
+    var found = WindowModel.protectedWindows(["a1", "b2", "c3"], output)
+    compare(Object.keys(found).join(","), "b2")
+
+    var single = WindowModel.protectedWindows(["a1"], '{"no_screen_share": true}\n')
+    compare(single.a1, true)
+
+    // A Hyprland without the property protects nothing.
+    compare(Object.keys(WindowModel.protectedWindows(["a1"], "prop not found\n")).length, 0)
+    compare(Object.keys(WindowModel.protectedWindows([], "")).length, 0)
+
+    // Answers that do not match the windows asked about are not used.
+    compare(WindowModel.protectedWindows(["a1", "b2"], '{"no_screen_share": true}\n'), null)
+    compare(WindowModel.protectedWindows(["a1"], ""), null)
+  }
+
+  function test_windowAspect() {
+    compare(WindowModel.windowAspect([1920, 1080]), 1920 / 1080)
+    compare(WindowModel.windowAspect([0, 1080]), 0)
+    compare(WindowModel.windowAspect(undefined), 0)
+    compare(WindowModel.windowAspect(["a", 4]), 0)
+  }
+
+  function test_maskIconRect() {
+    // Centred where the badge leaves the middle free.
+    var roomy = WindowModel.maskIconRect(400, 200, 60)
+    compare(roomy.size, 100)
+    compare(roomy.x, 150)
+    compare(roomy.y, 50)
+
+    var bare = WindowModel.maskIconRect(100, 100, 0)
+    compare(bare.size, 50)
+    compare(bare.x, 25)
+    compare(bare.y, 25)
+
+    // Beside the badge on a wide tile, above it on a tall one.
+    var wide = WindowModel.maskIconRect(120, 60, 50)
+    verify(wide.size > 0)
+    verify(wide.x + wide.size <= 120 - 50)
+    var tall = WindowModel.maskIconRect(60, 120, 50)
+    verify(tall.size > 0)
+    verify(tall.y + tall.size <= 120 - 50)
+
+    // No room left next to the badge.
+    compare(WindowModel.maskIconRect(40, 40, 38).size, 0)
+    compare(WindowModel.maskIconRect(0, 0, 0).size, 0)
+  }
+
   function test_previewSelection() {
     var config = WindowModel.normalizedConfig({ maxLivePreviews: 4 }, {})
     var shown = { "DP-1": "special:scratchpad" }
